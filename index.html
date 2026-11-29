@@ -1,0 +1,2181 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EduSphere LMS — Platform Pembelajaran Terpadu</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts: Inter -->
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Chart.js untuk Grafik Nilai Siswa -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body { font-family: 'Inter', sans-serif; }
+    @media print {
+      .no-print { display: none !important; }
+      body { background: white !important; }
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased">
+
+  <!-- Container Utama Aplikasi -->
+  <div id="app" class="min-h-screen flex flex-col">
+    <div class="flex-1 flex items-center justify-center p-6">
+      <div class="flex flex-col items-center gap-3">
+        <div class="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
+        <p class="text-slate-600 font-medium text-sm">Memuat EduSphere LMS...</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-50 space-y-2 pointer-events-none"></div>
+
+  <!-- Modal Container -->
+  <div id="modal-container"></div>
+
+  <!-- Script Modul Utama -->
+  <script type="module">
+    import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+    // =========================================================================
+    // 1. KONFIGURASI SUPABASE & STATE TERPUSAT
+    // =========================================================================
+    const savedSbUrl = localStorage.getItem('edusphere_sb_url') || (typeof __supabase_url !== 'undefined' ? __supabase_url : '');
+    const savedSbKey = localStorage.getItem('edusphere_sb_key') || (typeof __supabase_key !== 'undefined' ? __supabase_key : '');
+
+    let supabase = null;
+    let isSupabaseConnected = false;
+
+    function initSupabaseClient(url, key) {
+      if (url && key && url.startsWith('http')) {
+        try {
+          supabase = createClient(url, key);
+          isSupabaseConnected = true;
+          return true;
+        } catch (e) {
+          console.warn('Supabase init error:', e);
+        }
+      }
+      supabase = null;
+      isSupabaseConnected = false;
+      return false;
+    }
+
+    initSupabaseClient(savedSbUrl, savedSbKey);
+
+    const MENU_ITEMS = [
+      { id: 1, title: 'Presensi', icon: 'user-check' },
+      { id: 2, title: 'CP, TP, dan Alur Pembelajaran', icon: 'compass' },
+      { id: 3, title: 'Orientasi Masalah', icon: 'help-circle' },
+      { id: 4, title: 'Pre-Test dan Post-Test', icon: 'book-open' },
+      { id: 5, title: 'AI Tutor & AI Penilai', icon: 'brain' },
+      { id: 6, title: 'LKPD', icon: 'layers' },
+      { id: 7, title: 'Zoom dan Tempat Diskusi', icon: 'video' },
+      { id: 8, title: 'Remedial dan Pengayaan', icon: 'refresh-cw' },
+      { id: 9, title: 'Nilai Siswa', icon: 'award' },
+      { id: 10, title: 'Laporan Pembelajaran', icon: 'bar-chart-2' }
+    ];
+
+    const state = {
+      sbUser: null,
+      userProfile: JSON.parse(localStorage.getItem('edusphere_user_profile') || 'null'),
+      authMode: 'login',
+      selectedRole: 'guru',
+      authFormDraft: { name: '', email: '', inst: '' },
+      isSubmittingAuth: false,
+      classes: JSON.parse(localStorage.getItem('edusphere_classes') || '[]'),
+      selectedClassId: null,
+      activeMenu: 1,
+      subTabMenu4: 'diagnostik',
+      subTabMenu5: 'tutor',
+      reportFilterStudent: 'ALL',
+      aiLoading: false,
+      aiGradingLoading: false,
+      aiGradingResult: null,
+      quizSubmitting: false,
+      realtimeChannel: null,
+      classData: {
+        attendance: [],
+        cptp: { cp: '', tps: [], flow: [], attendanceDeadline: '', aiLimit: 20, aiAllowedTopics: '', kkm: 75, formativePrereqs: ['diagnostik', 'orientasi', 'modul'] },
+        orientation: { problemText: '', imageUrl: '', videoUrl: '', prompts: [], mandatory: true, deadline: '' },
+        orientationSubmissions: [],
+        learningFlow: { pretest: [], module: { title: '', text: '', pdfData: '', pdfName: '', videoUrl: '' }, posttest: [], manualPosttestUnlock: false },
+        flowProgress: [],
+        aiChats: [],
+        lkpd: { title: '', mode: 'individu', objectives: '', tools: '', steps: '', questions: [], simUrl: 'https://phet.colorado.edu/sims/html/forces-and-motion-basics/latest/forces-and-motion-basics_all.html', simInstructions: '' },
+        lkpdSubmissions: [],
+        zoomMeetings: [],
+        discussions: [],
+        assessments: { diagnostik: [], formatif: [], sumatif: [] },
+        assessmentSubmissions: [],
+        remedialEnrichment: { remedialMaterial: '', enrichmentMaterial: '' },
+        manualOverrides: []
+      }
+    };
+
+    // =========================================================================
+    // 2. LAYER ABSTRAKSI DATABASE SUPABASE (POSTGRES + STORAGE + LOCAL SYNC)
+    // =========================================================================
+    function getLocalClassStore(classId) {
+      const raw = localStorage.getItem(`edusphere_cls_${classId}`);
+      if (raw) {
+        try { return JSON.parse(raw); } catch {}
+      }
+      return {
+        attendance: [],
+        cptp: { cp: '', tps: [], flow: [], attendanceDeadline: '', aiLimit: 20, aiAllowedTopics: '', kkm: 75, formativePrereqs: ['diagnostik', 'orientasi', 'modul'] },
+        orientation: { problemText: '', imageUrl: '', videoUrl: '', prompts: [], mandatory: true, deadline: '' },
+        orientationSubmissions: [],
+        learningFlow: { pretest: [], module: { title: '', text: '', pdfData: '', pdfName: '', videoUrl: '' }, posttest: [], manualPosttestUnlock: false },
+        flowProgress: [],
+        aiChats: [],
+        lkpd: { title: '', mode: 'individu', objectives: '', tools: '', steps: '', questions: [], simUrl: 'https://phet.colorado.edu/sims/html/forces-and-motion-basics/latest/forces-and-motion-basics_all.html', simInstructions: '' },
+        lkpdSubmissions: [],
+        zoomMeetings: [],
+        discussions: [],
+        assessments: { diagnostik: [], formatif: [], sumatif: [] },
+        assessmentSubmissions: [],
+        remedialEnrichment: { remedialMaterial: '', enrichmentMaterial: '' },
+        manualOverrides: []
+      };
+    }
+
+    function persistLocalClassStore(classId) {
+      if (!classId) return;
+      localStorage.setItem(`edusphere_cls_${classId}`, JSON.stringify(state.classData));
+    }
+
+    // Sinkronisasi koleksi tabel Supabase (`lms_records`)
+    async function sbInsertRecord(classId, collectionName, payload) {
+      const id = 'rec_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+      const record = { id, ...payload };
+      state.classData[collectionName] = [...(state.classData[collectionName] || []), record];
+      persistLocalClassStore(classId);
+
+      if (isSupabaseConnected && supabase) {
+        await supabase.from('lms_records').insert({
+          id,
+          class_id: classId,
+          collection_name: collectionName,
+          data: record
+        });
+      }
+      return record;
+    }
+
+    async function sbUpdateRecord(classId, collectionName, recordId, patch) {
+      const list = state.classData[collectionName] || [];
+      const idx = list.findIndex(item => item.id === recordId);
+      if (idx !== -1) {
+        list[idx] = { ...list[idx], ...patch };
+        persistLocalClassStore(classId);
+        if (isSupabaseConnected && supabase) {
+          await supabase.from('lms_records').update({ data: list[idx] }).eq('id', recordId);
+        }
+      }
+    }
+
+    async function sbDeleteRecord(classId, collectionName, recordId) {
+      state.classData[collectionName] = (state.classData[collectionName] || []).filter(item => item.id !== recordId);
+      persistLocalClassStore(classId);
+      if (isSupabaseConnected && supabase) {
+        await supabase.from('lms_records').delete().eq('id', recordId);
+      }
+    }
+
+    async function sbUpsertConfig(classId, configKey, patch) {
+      state.classData[configKey] = { ...(state.classData[configKey] || {}), ...patch };
+      persistLocalClassStore(classId);
+      if (isSupabaseConnected && supabase) {
+        await supabase.from('lms_configs').upsert({
+          id: `${classId}_${configKey}`,
+          class_id: classId,
+          config_key: configKey,
+          data: state.classData[configKey]
+        });
+      }
+    }
+
+    async function fetchSupabaseClasses() {
+      if (!isSupabaseConnected || !supabase) return;
+      const { data, error } = await supabase.from('lms_classes').select('*');
+      if (!error && Array.isArray(data) && data.length > 0) {
+        state.classes = data.map(row => ({ id: row.id, ...(row.data || row) }));
+        localStorage.setItem('edusphere_classes', JSON.stringify(state.classes));
+        renderApp();
+      }
+    }
+
+    // =========================================================================
+    // 3. HELPER UTILITIES (ESCAPE, TOAST, FILE BASE64, GEMINI AI)
+    // =========================================================================
+    function esc(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      const el = document.createElement('div');
+      const colors = {
+        success: 'bg-emerald-600 text-white',
+        error: 'bg-red-600 text-white',
+        info: 'bg-slate-900 text-white'
+      };
+      el.className = `px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transition-all transform translate-y-0 ${colors[type] || colors.info}`;
+      el.innerHTML = `<span>${esc(message)}</span>`;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.classList.add('opacity-0');
+        setTimeout(() => el.remove(), 300);
+      }, 4000);
+    }
+
+    function fileToBase64(file, maxSizeKB = 750) {
+      return new Promise((resolve, reject) => {
+        if (file.size > maxSizeKB * 1024) {
+          reject(new Error(`Ukuran berkas (${(file.size / 1024).toFixed(0)} KB) melebihi batas maksimal ${maxSizeKB} KB.`));
+          return;
+        }
+        const reader = new FileReader();
+        reader.readAsDataURL(file);
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = (err) => reject(err);
+      });
+    }
+
+    async function callGeminiAPI(promptText, systemInstructionText = "", jsonSchema = null) {
+      const apiKey = "";
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+      const payload = {
+        contents: [{ parts: [{ text: promptText }] }],
+        ...(systemInstructionText && { systemInstruction: { parts: [{ text: systemInstructionText }] } }),
+        ...(jsonSchema && {
+          generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: jsonSchema
+          }
+        })
+      };
+
+      let delay = 1000;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const data = await response.json();
+          const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!text) throw new Error("Respons AI kosong");
+          return jsonSchema ? JSON.parse(text) : text;
+        } catch (err) {
+          if (attempt === 4) throw err;
+          await new Promise(res => setTimeout(res, delay));
+          delay *= 2;
+        }
+      }
+    }
+
+    async function logAudit(action, details, extra = {}) {
+      if (!state.selectedClassId || !state.userProfile) return;
+      try {
+        await sbInsertRecord(state.selectedClassId, 'manualOverrides', {
+          actorId: state.userProfile.uid,
+          actorName: state.userProfile.name,
+          role: state.userProfile.role,
+          action,
+          details,
+          ...extra,
+          timestamp: new Date().toISOString()
+        });
+      } catch (e) {
+        console.warn("Audit log skip:", e);
+      }
+    }
+
+    // =========================================================================
+    // 4. CONDITIONAL ACCESS & LEARNING PROGRESS ENGINE
+    // =========================================================================
+    function getStudentProgress() {
+      if (!state.userProfile || state.userProfile.role !== 'siswa' || !state.selectedClassId) return null;
+      const uid = state.userProfile.uid;
+      const cd = state.classData;
+      const kkm = cd.cptp.kkm || 75;
+
+      // 1. Wajib Presensi terlebih dahulu
+      const hasAttendance = cd.attendance.some(a => a.studentId === uid);
+
+      // 2. Asesmen Diagnostik Kognitif (terbuka setelah Presensi)
+      const diagSub = cd.assessmentSubmissions.find(s => s.studentId === uid && s.type === 'diagnostik');
+      const isDiagDone = !!diagSub;
+
+      // 3. Orientasi Masalah (terbuka setelah Presensi & Diagnostik)
+      const oriSub = cd.orientationSubmissions.find(s => s.studentId === uid);
+      const isOriDone = !!oriSub;
+
+      // 4. Alur Pre-Test -> Modul + Formatif -> LKPD -> Sumatif -> Post-Test
+      const flowRec = cd.flowProgress.find(f => f.studentId === uid) || {};
+      const isPretestDone = !!flowRec.pretestDone;
+      const isModuleRead = flowRec.moduleStatus === 'Selesai dipelajari';
+
+      const formSub = cd.assessmentSubmissions.find(s => s.studentId === uid && s.type === 'formatif');
+      const isFormDone = !!formSub;
+      const isModuleAndFormDone = isModuleRead && isFormDone;
+
+      const lkpdSub = cd.lkpdSubmissions.find(s => s.studentId === uid);
+      const isLkpdSubmitted = lkpdSub && ['Sudah Dikumpulkan', 'Terlambat', 'Sudah Dinilai'].includes(lkpdSub.status);
+
+      const sumSub = cd.assessmentSubmissions.find(s => s.studentId === uid && s.type === 'sumatif');
+      const isSumDone = !!sumSub;
+      const finalSumScore = sumSub ? (sumSub.confirmedScore ?? sumSub.aiScore ?? 0) : null;
+
+      const isPosttestDone = !!flowRec.posttestDone;
+
+      const overrides = cd.manualOverrides.filter(o => o.targetStudentId === uid);
+      const isManuallyUnlocked = (activityKey) => {
+        const rel = overrides.filter(o => o.activityKey === activityKey);
+        if (rel.length === 0) return false;
+        rel.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+        return rel[0].action === 'UNLOCK';
+      };
+
+      const canAccessDiagnostik = hasAttendance || isManuallyUnlocked('diagnostik');
+      const canAccessOrientation = (hasAttendance && isDiagDone) || isManuallyUnlocked('orientasi');
+      const canAccessPretest = isDiagDone || isManuallyUnlocked('pretest');
+      const canAccessModule = isPretestDone || isManuallyUnlocked('modul');
+      const canAccessLKPD = isModuleAndFormDone || isManuallyUnlocked('lkpd');
+      const canAccessSummative = isLkpdSubmitted || isManuallyUnlocked('sumatif');
+      const canAccessPosttest = isSumDone || isManuallyUnlocked('posttest');
+
+      const isTuntas = finalSumScore !== null && finalSumScore >= kkm;
+      const canAccessRemedial = (isSumDone && !isTuntas) || isManuallyUnlocked('remedial');
+      const canAccessEnrichment = (isSumDone && isTuntas && isPosttestDone) || isManuallyUnlocked('pengayaan');
+
+      return {
+        hasAttendance,
+        isDiagDone,
+        diagSub,
+        isOriDone,
+        oriSub,
+        flowRec,
+        isPretestDone,
+        isModuleRead,
+        isFormDone,
+        formSub,
+        isModuleAndFormDone,
+        isLkpdSubmitted,
+        lkpdSub,
+        isSumDone,
+        sumSub,
+        finalSumScore,
+        isPosttestDone,
+        isTuntas,
+        canAccessDiagnostik,
+        canAccessOrientation,
+        canAccessPretest,
+        canAccessModule,
+        canAccessLKPD,
+        canAccessSummative,
+        canAccessPosttest,
+        canAccessRemedial,
+        canAccessEnrichment
+      };
+    }
+
+    // =========================================================================
+    // 5. MESIN RENDER ANTARMUKA UTAMA & ROUTING
+    // =========================================================================
+    let gradeChartInstance = null;
+
+    function renderApp() {
+      const root = document.getElementById('app');
+      if (!state.userProfile) {
+        root.innerHTML = renderAuthView();
+        lucide.createIcons();
+        return;
+      }
+
+      const currentClass = state.classes.find(c => c.id === state.selectedClassId);
+      if (!currentClass) {
+        root.innerHTML = renderLobbyView();
+        lucide.createIcons();
+        return;
+      }
+
+      root.innerHTML = renderWorkspaceView(currentClass);
+      lucide.createIcons();
+
+      if (state.activeMenu === 9) {
+        setTimeout(() => renderGradeChart(currentClass), 50);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // HALAMAN LOGIN & REGISTRASI + PENGATURAN SUPABASE
+    // -------------------------------------------------------------------------
+    function renderAuthView() {
+      return `
+        <div class="min-h-screen bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 flex flex-col items-center justify-center p-4 relative">
+          <button onclick="window.openSupabaseModal()" class="absolute top-4 right-4 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-2 backdrop-blur-md border border-white/15">
+            <span class="w-2 h-2 rounded-full ${isSupabaseConnected ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
+            <span>Supabase: ${isSupabaseConnected ? 'Terhubung' : 'Mode Lokal (Klik Konfigurasi)'}</span>
+          </button>
+
+          <div class="max-w-md w-full bg-white rounded-2xl shadow-2xl overflow-hidden border border-slate-100">
+            <div class="bg-indigo-600 p-6 text-white text-center">
+              <div class="w-14 h-14 bg-white/15 rounded-2xl flex items-center justify-center mx-auto mb-3">
+                <i data-lucide="graduation-cap" class="w-8 h-8 text-white"></i>
+              </div>
+              <h1 class="text-2xl font-extrabold tracking-tight">EduSphere LMS</h1>
+              <p class="text-indigo-100 text-xs mt-1">Platform Pembelajaran Terpadu Berbasis Supabase & AI</p>
+            </div>
+
+            <div class="p-6">
+              <div class="flex rounded-xl bg-slate-100 p-1 mb-5">
+                <button type="button" onclick="window.setAuthMode('login')" class="flex-1 py-2 text-xs font-bold rounded-lg transition ${state.authMode === 'login' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600'}">
+                  Masuk / Akses Cepat
+                </button>
+                <button type="button" onclick="window.setAuthMode('register')" class="flex-1 py-2 text-xs font-bold rounded-lg transition ${state.authMode === 'register' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600'}">
+                  Registrasi Akun
+                </button>
+              </div>
+
+              <form onsubmit="window.handleAuthSubmit(event)" class="space-y-4">
+                <div>
+                  <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">Pilih Peran Pengguna</label>
+                  <div class="grid grid-cols-2 gap-3">
+                    <button type="button" onclick="window.setRole('guru')" class="p-3 rounded-xl border-2 text-left transition flex items-center gap-2.5 ${state.selectedRole === 'guru' ? 'border-indigo-600 bg-indigo-50 text-indigo-900' : 'border-slate-200 text-slate-600'}">
+                      <i data-lucide="book-open" class="w-5 h-5 text-indigo-600 shrink-0"></i>
+                      <div>
+                        <div class="font-bold text-xs">Guru</div>
+                        <div class="text-[10px] opacity-75">Kelola kelas & nilai</div>
+                      </div>
+                    </button>
+                    <button type="button" onclick="window.setRole('siswa')" class="p-3 rounded-xl border-2 text-left transition flex items-center gap-2.5 ${state.selectedRole === 'siswa' ? 'border-indigo-600 bg-indigo-50 text-indigo-900' : 'border-slate-200 text-slate-600'}">
+                      <i data-lucide="users" class="w-5 h-5 text-indigo-600 shrink-0"></i>
+                      <div>
+                        <div class="font-bold text-xs">Peserta Didik</div>
+                        <div class="text-[10px] opacity-75">Ikuti pembelajaran</div>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Nama Lengkap & Gelar *</label>
+                  <input type="text" required value="${esc(state.authFormDraft.name)}" oninput="state.authFormDraft.name=this.value" placeholder="${state.selectedRole === 'guru' ? 'Contoh: Remadhani, S.Pd., Gr., M.Pd.' : 'Contoh: Ahmad Fauzan'}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Alamat Email *</label>
+                  <input type="email" required value="${esc(state.authFormDraft.email)}" oninput="state.authFormDraft.email=this.value" placeholder="nama@sekolah.sch.id" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Instansi / Sekolah</label>
+                  <input type="text" value="${esc(state.authFormDraft.inst)}" oninput="state.authFormDraft.inst=this.value" placeholder="Contoh: SMA Negeri 1 Sekayu" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+
+                <button type="submit" ${state.isSubmittingAuth ? 'disabled' : ''} class="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-lg text-sm flex items-center justify-center gap-2 transition">
+                  <span>${state.isSubmittingAuth ? 'Memproses...' : (state.authMode === 'login' ? 'Masuk ke Dashboard' : 'Daftar & Masuk')}</span>
+                  <i data-lucide="chevron-right" class="w-4 h-4"></i>
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // -------------------------------------------------------------------------
+    // HALAMAN LOBI KELAS (GURU & SISWA)
+    // -------------------------------------------------------------------------
+    function renderLobbyView() {
+      const isGuru = state.userProfile.role === 'guru';
+      const myClasses = isGuru
+        ? state.classes.filter(c => c.teacherId === state.userProfile.uid && !c.archived)
+        : state.classes.filter(c => (c.students || []).some(s => s.uid === state.userProfile.uid) && !c.archived);
+
+      return `
+        <div class="min-h-screen bg-slate-50">
+          <header class="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white">
+                <i data-lucide="graduation-cap" class="w-6 h-6"></i>
+              </div>
+              <div>
+                <h1 class="font-bold text-slate-900 text-base">EduSphere LMS — Dashboard ${isGuru ? 'Guru' : 'Peserta Didik'}</h1>
+                <p class="text-xs text-slate-500">${esc(state.userProfile.name)} • ${esc(state.userProfile.institution)}</p>
+              </div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button onclick="window.openSupabaseModal()" class="px-3 py-2 text-xs font-semibold rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-full ${isSupabaseConnected ? 'bg-emerald-500' : 'bg-amber-500'}"></span>
+                <span>DB Supabase</span>
+              </button>
+              <button onclick="window.logoutUser()" class="px-3.5 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 rounded-xl border border-red-200">
+                Keluar / Ganti Akun
+              </button>
+            </div>
+          </header>
+
+          <div class="max-w-6xl mx-auto p-6 space-y-6">
+            <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <div>
+                <h2 class="text-lg font-bold text-slate-900">${isGuru ? 'Buat & Kelola Kelas Pembelajaran' : 'Bergabung ke Kelas Menggunakan Kode'}</h2>
+                <p class="text-xs text-slate-500 mt-1">
+                  ${isGuru ? 'Bebas untuk semua mata pelajaran, jenjang, dan kelas. Setiap kelas memiliki database terisolasi.' : 'Masukkan kode kelas unik dari guru untuk mengakses presensi, pre-test/post-test, LKPD, dan nilai.'}
+                </p>
+              </div>
+
+              ${isGuru ? `
+                <button onclick="window.openCreateClassModal()" class="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs flex items-center gap-2 shadow-md shrink-0">
+                  <i data-lucide="plus" class="w-4 h-4"></i> Buat Kelas Baru
+                </button>
+              ` : `
+                <form onsubmit="window.handleJoinClass(event)" class="flex w-full md:w-auto gap-2">
+                  <input id="join-code-input" type="text" required placeholder="Kode Kelas (mis. AB12CD)" class="px-4 py-2.5 border border-slate-300 rounded-xl text-xs font-mono uppercase outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <button type="submit" class="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs shrink-0">
+                    Gabung Kelas
+                  </button>
+                </form>
+              `}
+            </div>
+
+            <div>
+              <h3 class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-4">
+                ${isGuru ? `Kelas yang Anda Ampu (${myClasses.length})` : `Kelas yang Anda Ikuti (${myClasses.length})`}
+              </h3>
+              ${myClasses.length === 0 ? `
+                <div class="bg-white border-2 border-dashed border-slate-200 rounded-2xl p-12 text-center">
+                  <i data-lucide="book-open" class="w-12 h-12 text-slate-300 mx-auto mb-3"></i>
+                  <p class="text-slate-600 font-semibold text-sm">Belum ada kelas aktif.</p>
+                  <p class="text-xs text-slate-400 mt-1">${isGuru ? 'Klik tombol "Buat Kelas Baru" untuk memulai.' : 'Minta kode kelas dari guru Anda lalu masukkan di atas.'}</p>
+                </div>
+              ` : `
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                  ${myClasses.map(cls => `
+                    <div onclick="window.selectClass('${cls.id}')" class="bg-white rounded-2xl border border-slate-200 hover:border-indigo-400 hover:shadow-lg transition cursor-pointer overflow-hidden flex flex-col">
+                      <div class="bg-gradient-to-r from-indigo-600 to-blue-600 p-5 text-white">
+                        <div class="flex justify-between items-center text-[11px]">
+                          <span class="px-2.5 py-0.5 bg-white/20 rounded-md font-semibold">${esc(cls.level)}</span>
+                          <span class="font-mono bg-black/25 px-2.5 py-0.5 rounded-md">Kode: ${esc(cls.code)}</span>
+                        </div>
+                        <h4 class="font-bold text-lg mt-3">${esc(cls.subject)}</h4>
+                        <p class="text-indigo-100 text-xs mt-0.5">${esc(cls.className)} • ${esc(cls.semester)}</p>
+                      </div>
+                      <div class="p-5 flex-1 flex flex-col justify-between space-y-4">
+                        <p class="text-xs text-slate-600 line-clamp-2">${esc(cls.description || 'Ruang pembelajaran interaktif.')}</p>
+                        <div class="flex items-center justify-between pt-3 border-t border-slate-100 text-xs text-slate-500">
+                          <span class="flex items-center gap-1.5"><i data-lucide="users" class="w-4 h-4"></i> ${(cls.students || []).length} Peserta Didik</span>
+                          ${isGuru ? `<button onclick="window.archiveClass('${cls.id}', event)" class="text-slate-400 hover:text-red-600 p-1" title="Arsipkan"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // -------------------------------------------------------------------------
+    // HALAMAN WORKSPACE KELAS (10 MENU TERPADU)
+    // -------------------------------------------------------------------------
+    function renderWorkspaceView(currentClass) {
+      const isGuru = state.userProfile.role === 'guru';
+      const prog = !isGuru ? getStudentProgress() : null;
+
+      return `
+        <div class="min-h-screen bg-slate-50 flex flex-col md:flex-row">
+          <!-- SIDEBAR -->
+          <aside class="w-full md:w-72 bg-slate-900 text-slate-200 flex flex-col shrink-0 no-print">
+            <div class="p-4 border-b border-slate-800 flex items-center gap-3">
+              <div class="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center font-extrabold text-white shrink-0">ES</div>
+              <div class="truncate">
+                <div class="font-bold text-white text-sm truncate">${esc(currentClass.subject)}</div>
+                <div class="text-[11px] text-slate-400 truncate">${esc(currentClass.className)} • ${esc(currentClass.level)}</div>
+              </div>
+            </div>
+
+            <div class="p-3 border-b border-slate-800 space-y-2">
+              <button onclick="window.exitClass()" class="w-full py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-2">
+                <i data-lucide="layout-dashboard" class="w-3.5 h-3.5"></i> Daftar Semua Kelas
+              </button>
+              <div class="bg-slate-800/60 rounded-xl p-2.5 flex items-center justify-between text-xs">
+                <span class="text-slate-400">Kode Kelas:</span>
+                <span class="font-mono font-bold text-indigo-400 tracking-wider">${esc(currentClass.code)}</span>
+              </div>
+            </div>
+
+            <nav class="flex-1 overflow-y-auto p-2 space-y-1">
+              ${MENU_ITEMS.map(m => {
+                const active = state.activeMenu === m.id;
+                let badge = '';
+                if (!isGuru && prog) {
+                  if (m.id === 1 && prog.hasAttendance) badge = '<i data-lucide="check-circle" class="w-3.5 h-3.5 text-emerald-400 shrink-0"></i>';
+                  if (m.id === 3) badge = !prog.canAccessOrientation ? '<i data-lucide="lock" class="w-3.5 h-3.5 text-amber-400 shrink-0"></i>' : (prog.isOriDone ? '<i data-lucide="check-circle" class="w-3.5 h-3.5 text-emerald-400 shrink-0"></i>' : '');
+                  if (m.id === 4) badge = !prog.canAccessDiagnostik ? '<i data-lucide="lock" class="w-3.5 h-3.5 text-amber-400 shrink-0"></i>' : (prog.isPosttestDone ? '<i data-lucide="check-circle" class="w-3.5 h-3.5 text-emerald-400 shrink-0"></i>' : '');
+                  if (m.id === 6) badge = !prog.canAccessLKPD ? '<i data-lucide="lock" class="w-3.5 h-3.5 text-amber-400 shrink-0"></i>' : (prog.isLkpdSubmitted ? '<i data-lucide="check-circle" class="w-3.5 h-3.5 text-emerald-400 shrink-0"></i>' : '');
+                  if (m.id === 8) badge = (!prog.canAccessRemedial && !prog.canAccessEnrichment) ? '<i data-lucide="lock" class="w-3.5 h-3.5 text-amber-400 shrink-0"></i>' : '';
+                }
+                return `
+                  <button onclick="window.setActiveMenu(${m.id})" class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left text-xs font-medium transition ${active ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800 hover:text-white'}">
+                    <span class="w-5 h-5 rounded-md flex items-center justify-center text-[11px] font-bold shrink-0 ${active ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-400'}">${m.id}</span>
+                    <i data-lucide="${m.icon}" class="w-4 h-4 shrink-0"></i>
+                    <span class="flex-1 leading-snug">${esc(m.title)}</span>
+                    ${badge}
+                  </button>
+                `;
+              }).join('')}
+            </nav>
+
+            <div class="p-3 border-t border-slate-800 flex items-center justify-between">
+              <div class="truncate pr-2">
+                <div class="text-xs font-bold text-white truncate">${esc(state.userProfile.name)}</div>
+                <div class="text-[11px] text-indigo-400 capitalize">${esc(state.userProfile.role)}</div>
+              </div>
+              <button onclick="window.logoutUser()" title="Keluar" class="p-2 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-red-400">
+                <i data-lucide="log-out" class="w-4 h-4"></i>
+              </button>
+            </div>
+          </aside>
+
+          <!-- AREA KONTEN -->
+          <main class="flex-1 flex flex-col min-w-0">
+            <header class="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4 sticky top-0 z-20 no-print">
+              <div>
+                <div class="flex items-center gap-2 text-xs text-slate-500 font-medium">
+                  <span>${esc(currentClass.level)}</span> • <span>${esc(currentClass.semester)}</span> • <span>Guru: ${esc(currentClass.teacherName)}</span>
+                </div>
+                <h1 class="text-lg md:text-xl font-extrabold text-slate-900 mt-0.5">
+                  ${state.activeMenu}. ${esc(MENU_ITEMS.find(m => m.id === state.activeMenu)?.title)}
+                </h1>
+              </div>
+              <span class="px-3 py-1 rounded-full text-xs font-bold ${isGuru ? 'bg-purple-100 text-purple-800' : 'bg-sky-100 text-sky-800'}">
+                Mode ${isGuru ? 'Guru Pengampu' : 'Peserta Didik'}
+              </span>
+            </header>
+
+            <div class="p-4 md:p-6 max-w-7xl w-full mx-auto space-y-6">
+              ${renderMenuContent(state.activeMenu, currentClass, isGuru, prog)}
+            </div>
+          </main>
+        </div>
+      `;
+    }
+
+    function renderMenuContent(menuId, currentClass, isGuru, prog) {
+      switch (menuId) {
+        case 1: return renderMenu1Presensi(currentClass, isGuru);
+        case 2: return renderMenu2CPTP(currentClass, isGuru);
+        case 3: return renderMenu3Orientasi(currentClass, isGuru, prog);
+        case 4: return renderMenu4PrePostTest(currentClass, isGuru, prog);
+        case 5: return renderMenu5AITutorPenilai(currentClass, isGuru);
+        case 6: return renderMenu6LKPD(currentClass, isGuru, prog);
+        case 7: return renderMenu7ZoomDiskusi(currentClass, isGuru);
+        case 8: return renderMenu8RemedialPengayaan(currentClass, isGuru, prog);
+        case 9: return renderMenu9NilaiSiswa(currentClass, isGuru);
+        case 10: return renderMenu10Laporan(currentClass, isGuru);
+        default: return '';
+      }
+    }
+
+    // =========================================================================
+    // MENU 1: PRESENSI (HADIR LANGSUNG, SAKIT/IZIN WAJIB UPLOAD BUKTI)
+    // =========================================================================
+    function renderMenu1Presensi(currentClass, isGuru) {
+      const cd = state.classData;
+      const total = cd.attendance.length;
+      const hadir = cd.attendance.filter(a => a.status === 'HADIR').length;
+      const pct = total > 0 ? Math.round((hadir / total) * 100) : 0;
+
+      if (!isGuru) {
+        const myAtt = cd.attendance.filter(a => a.studentId === state.userProfile.uid);
+        return `
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-5">
+            <div class="border-b pb-3">
+              <h2 class="font-bold text-lg text-slate-900">Formulir Presensi Peserta Didik</h2>
+              <p class="text-xs text-slate-500">Presensi wajib diisi sebelum membuka Asesmen Diagnostik Kognitif. Status <strong>HADIR</strong> dapat langsung dikirim; <strong>SAKIT / IZIN</strong> wajib mengunggah bukti pendukung.</p>
+            </div>
+            <form onsubmit="window.submitAttendance(event)" class="space-y-4">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Pertemuan / Sesi</label>
+                <input id="att-topic" type="text" value="Pertemuan 1" required class="w-full md:w-1/2 px-3.5 py-2 border rounded-xl text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1.5">Status Kehadiran</label>
+                <select id="att-status" onchange="window.toggleAttProof(this.value)" class="w-full md:w-1/2 px-3.5 py-2.5 border rounded-xl text-sm bg-white font-semibold">
+                  <option value="HADIR">HADIR (Langsung Kirim)</option>
+                  <option value="SAKIT">SAKIT (Wajib Alasan & Unggah Bukti)</option>
+                  <option value="IZIN">IZIN (Wajib Alasan & Unggah Bukti)</option>
+                </select>
+              </div>
+              <div id="att-proof-box" class="hidden p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-3">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Alasan Sakit / Izin *</label>
+                  <textarea id="att-reason" rows="2" placeholder="Tuliskan keterangan sakit atau izin..." class="w-full p-2.5 border rounded-xl text-xs bg-white"></textarea>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Unggah Bukti Surat / Foto (JPG, PNG, PDF) *</label>
+                  <input id="att-file" type="file" accept=".jpg,.jpeg,.png,.pdf" onchange="window.previewAttFile(event)" class="text-xs" />
+                  <div id="att-preview" class="mt-2"></div>
+                </div>
+              </div>
+              <button type="submit" class="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs shadow-md">
+                Kirim Presensi
+              </button>
+            </form>
+
+            <div class="pt-4 border-t">
+              <h3 class="font-bold text-sm mb-2">Riwayat Presensi Anda</h3>
+              <div class="overflow-x-auto">
+                <table class="w-full text-left text-xs border-collapse">
+                  <thead><tr class="bg-slate-100"><th class="p-2.5">Waktu</th><th class="p-2.5">Pertemuan</th><th class="p-2.5">Status</th><th class="p-2.5">Keterangan</th></tr></thead>
+                  <tbody class="divide-y">
+                    ${myAtt.map(a => `
+                      <tr>
+                        <td class="p-2.5">${new Date(a.timestamp).toLocaleString('id-ID')}</td>
+                        <td class="p-2.5 font-semibold">${esc(a.meetingTopic)}</td>
+                        <td class="p-2.5"><span class="px-2 py-0.5 rounded-full font-bold text-[10px] ${a.status === 'HADIR' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">${esc(a.status)}</span></td>
+                        <td class="p-2.5">${esc(a.teacherNote || a.reason || '-')}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="space-y-6">
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div class="bg-white p-5 rounded-2xl border border-slate-200">
+              <div class="text-xs font-bold text-slate-400 uppercase">Persentase Kehadiran</div>
+              <div class="text-3xl font-extrabold text-indigo-600 mt-1">${pct}%</div>
+              <div class="text-xs text-slate-500 mt-1">${hadir} Hadir dari ${total} catatan</div>
+            </div>
+            <div class="bg-white p-5 rounded-2xl border border-slate-200 md:col-span-2 flex items-end gap-3">
+              <div class="flex-1">
+                <label class="block text-xs font-bold text-slate-700 mb-1">Batas Waktu Presensi</label>
+                <input id="att-deadline" type="datetime-local" value="${esc(cd.cptp.attendanceDeadline || '')}" class="w-full px-3 py-2 border rounded-xl text-xs" />
+              </div>
+              <button onclick="window.saveAttDeadline()" class="px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-semibold">Simpan Batas</button>
+            </div>
+          </div>
+
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+            <h3 class="font-bold text-base">Daftar Presensi & Verifikasi Bukti Sakit / Izin</h3>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs border-collapse">
+                <thead><tr class="bg-slate-100"><th class="p-3">Peserta Didik</th><th class="p-3">Pertemuan</th><th class="p-3">Status</th><th class="p-3">Alasan & Bukti</th><th class="p-3">Aksi</th></tr></thead>
+                <tbody class="divide-y">
+                  ${cd.attendance.map(a => `
+                    <tr>
+                      <td class="p-3 font-bold">${esc(a.studentName)}</td>
+                      <td class="p-3">${esc(a.meetingTopic)}<div class="text-[10px] text-slate-400">${new Date(a.timestamp).toLocaleString('id-ID')}</div></td>
+                      <td class="p-3"><span class="px-2.5 py-0.5 rounded-full font-bold text-[10px] ${a.status === 'HADIR' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">${esc(a.status)}</span></td>
+                      <td class="p-3">${esc(a.reason || '-')}${a.proofData ? `<br><button onclick="window.viewProof('${a.id}')" class="text-indigo-600 underline font-semibold mt-1">Lihat Bukti (${esc(a.proofName)})</button>` : ''}</td>
+                      <td class="p-3">
+                        ${a.status === 'MENUNGGU VERIFIKASI' ? `
+                          <button onclick="window.verifyAtt('${a.id}', true)" class="px-2.5 py-1 bg-emerald-600 text-white rounded font-semibold mr-1">Terima</button>
+                          <button onclick="window.verifyAtt('${a.id}', false)" class="px-2.5 py-1 bg-red-600 text-white rounded font-semibold">Tolak</button>
+                        ` : '<span class="text-slate-400">-</span>'}
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 2: CP, TP, DAN ALUR PEMBELAJARAN
+    // =========================================================================
+    function renderMenu2CPTP(currentClass, isGuru) {
+      const cptp = state.classData.cptp;
+      return `
+        <div class="space-y-6">
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-3">
+            <h2 class="font-bold text-base">A. Capaian Pembelajaran (CP)</h2>
+            ${isGuru ? `
+              <textarea id="cptp-cp" rows="3" class="w-full p-3 border rounded-xl text-sm" placeholder="Tuliskan Capaian Pembelajaran...">${esc(cptp.cp || '')}</textarea>
+            ` : `<div class="p-4 bg-slate-50 rounded-xl text-sm whitespace-pre-wrap">${esc(cptp.cp || 'Belum diisi oleh guru.')}</div>`}
+          </div>
+
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-3">
+            <h2 class="font-bold text-base">B. Tujuan Pembelajaran (TP) & Indikator</h2>
+            ${isGuru ? `
+              <div class="grid grid-cols-1 md:grid-cols-12 gap-2">
+                <input id="tp-code" type="text" value="TP.${(cptp.tps || []).length + 1}" class="md:col-span-2 px-3 py-2 border rounded-xl text-xs" />
+                <input id="tp-desc" type="text" placeholder="Deskripsi Tujuan Pembelajaran..." class="md:col-span-5 px-3 py-2 border rounded-xl text-xs" />
+                <input id="tp-ind" type="text" placeholder="Indikator Ketercapaian..." class="md:col-span-3 px-3 py-2 border rounded-xl text-xs" />
+                <button onclick="window.addTP()" class="md:col-span-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold py-2">+ Tambah TP</button>
+              </div>
+            ` : ''}
+            <div class="space-y-2">
+              ${(cptp.tps || []).map(tp => `
+                <div class="p-3.5 border rounded-xl flex justify-between items-center text-xs">
+                  <div><span class="px-2 py-0.5 bg-indigo-100 text-indigo-800 font-bold rounded mr-2">${esc(tp.code)}</span><strong>${esc(tp.description)}</strong><div class="text-slate-500 mt-1">Indikator: ${esc(tp.indicator || '-')}</div></div>
+                  ${isGuru ? `<button onclick="window.removeTP('${tp.id}')" class="text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-3">
+            <h2 class="font-bold text-base">C. Alur Kegiatan & Alokasi Waktu</h2>
+            ${isGuru ? `
+              <div class="grid grid-cols-1 md:grid-cols-12 gap-2">
+                <input id="flow-title" type="text" placeholder="Tahapan (mis. Inti)" class="md:col-span-3 px-3 py-2 border rounded-xl text-xs" />
+                <input id="flow-desc" type="text" placeholder="Deskripsi kegiatan..." class="md:col-span-5 px-3 py-2 border rounded-xl text-xs" />
+                <input id="flow-dur" type="text" value="3 JP (135 Menit)" class="md:col-span-2 px-3 py-2 border rounded-xl text-xs" />
+                <button onclick="window.addFlowStep()" class="md:col-span-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold py-2">+ Tahap</button>
+              </div>
+            ` : ''}
+            <div class="space-y-2">
+              ${(cptp.flow || []).map((st, idx) => `
+                <div class="p-3.5 border rounded-xl flex justify-between items-center text-xs">
+                  <div><strong>${idx + 1}. ${esc(st.title)}</strong> <span class="px-2 py-0.5 bg-slate-100 rounded text-[11px] ml-1">${esc(st.duration)}</span><p class="text-slate-600 mt-1">${esc(st.description)}</p></div>
+                  ${isGuru ? `<button onclick="window.removeFlowStep('${st.id}')" class="text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
+                </div>
+              `).join('')}
+            </div>
+            ${isGuru ? `<button onclick="window.saveCPOnly()" class="px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs">Simpan Perubahan CP, TP & Alur</button>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 3: ORIENTASI MASALAH (MEMUAT ORIENTASI MASALAH & PERTANYAAN PEMANTIK)
+    // =========================================================================
+    function renderMenu3Orientasi(currentClass, isGuru, prog) {
+      if (!isGuru && prog && !prog.canAccessOrientation) {
+        return `
+          <div class="bg-white p-8 rounded-2xl border-2 border-amber-200 text-center max-w-xl mx-auto space-y-3">
+            <i data-lucide="lock" class="w-12 h-12 text-amber-500 mx-auto"></i>
+            <h2 class="text-lg font-bold">Orientasi Masalah Terkunci</h2>
+            <p class="text-xs text-slate-600">Anda wajib mengisi <strong>Presensi (Menu 1)</strong> dan menyelesaikan <strong>Asesmen Diagnostik Kognitif (Menu 4)</strong> terlebih dahulu.</p>
+            <button onclick="window.setActiveMenu(4)" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Buka Asesmen Diagnostik</button>
+          </div>
+        `;
+      }
+
+      const ori = state.classData.orientation;
+      const mySub = state.classData.orientationSubmissions.find(s => s.studentId === state.userProfile.uid);
+
+      return `
+        <div class="space-y-6">
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+            <h2 class="font-bold text-lg text-slate-900 border-b pb-2">Orientasi Masalah Kontekstual</h2>
+            ${isGuru ? `
+              <textarea id="ori-problem" rows="4" placeholder="Tuliskan studi kasus / permasalahan kontekstual..." class="w-full p-3 border rounded-xl text-sm">${esc(ori.problemText || '')}</textarea>
+              <input id="ori-video" type="url" placeholder="URL Video Stimulus (YouTube Embed)..." value="${esc(ori.videoUrl || '')}" class="w-full px-3 py-2 border rounded-xl text-xs" />
+            ` : `
+              <div class="p-4 bg-indigo-50/60 border border-indigo-100 rounded-xl text-sm whitespace-pre-wrap">${esc(ori.problemText || 'Belum ada deskripsi masalah.')}</div>
+              ${ori.videoUrl ? `<iframe src="${esc(ori.videoUrl)}" class="w-full h-80 rounded-xl border" allowfullscreen></iframe>` : ''}
+            `}
+          </div>
+
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+            <h3 class="font-bold text-base text-slate-900">Pertanyaan Pemantik</h3>
+            ${isGuru ? `
+              <div class="flex gap-2">
+                <input id="ori-new-prompt" type="text" placeholder="Tambah pertanyaan pemantik..." class="flex-1 px-3 py-2 border rounded-xl text-xs" />
+                <button onclick="window.addOriPrompt()" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold">+ Pertanyaan</button>
+              </div>
+            ` : ''}
+
+            <div class="space-y-2.5">
+              ${(ori.prompts || []).map((p, idx) => `
+                <div class="p-3.5 bg-slate-50 border rounded-xl flex justify-between items-center text-xs">
+                  <div><strong class="text-indigo-700">Pertanyaan ${idx + 1}:</strong> ${esc(p.text)}</div>
+                  ${isGuru ? `<button onclick="window.removeOriPrompt('${p.id}')" class="text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
+                </div>
+              `).join('')}
+            </div>
+
+            ${isGuru ? `
+              <button onclick="window.saveOrientation()" class="px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs">Simpan Orientasi & Pertanyaan Pemantik</button>
+            ` : mySub ? `
+              <div class="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-xs space-y-1">
+                <div class="font-bold text-emerald-800">Tanggapan Anda Sudah Terkirim</div>
+                <div>${esc(mySub.answers?.general || JSON.stringify(mySub.answers))}</div>
+              </div>
+            ` : `
+              <form onsubmit="window.submitOrientation(event)" class="space-y-3 pt-3 border-t">
+                <label class="block text-xs font-bold">Tuliskan Jawaban & Analisis Pertanyaan Pemantik:</label>
+                <textarea id="ori-student-ans" rows="3" required class="w-full p-3 border rounded-xl text-sm"></textarea>
+                <button type="submit" class="px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs">Kirim Tanggapan</button>
+              </form>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 4: PRE-TEST DAN POST-TEST (5 TAHAP BERURUTAN DENGAN IKON KUNCI)
+    // =========================================================================
+    function renderMenu4PrePostTest(currentClass, isGuru, prog) {
+      const stages = [
+        { key: 'diagnostik', label: '1. Asesmen Diagnostik Kognitif', unlocked: isGuru || prog?.canAccessDiagnostik, done: prog?.isDiagDone, lockReason: 'Wajib mengisi Presensi (Menu 1) terlebih dahulu.' },
+        { key: 'pretest', label: '2. Pre-Test', unlocked: isGuru || prog?.canAccessPretest, done: prog?.isPretestDone, lockReason: 'Wajib mengumpulkan Asesmen Diagnostik Kognitif terlebih dahulu.' },
+        { key: 'modul', label: '3. Modul & Formatif', unlocked: isGuru || prog?.canAccessModule, done: prog?.isModuleAndFormDone, lockReason: 'Wajib mengumpulkan Pre-Test terlebih dahulu.' },
+        { key: 'sumatif', label: '4. Asesmen Sumatif', unlocked: isGuru || prog?.canAccessSummative, done: prog?.isSumDone, lockReason: 'Wajib menyelesaikan Modul + Formatif serta mengumpulkan LKPD (Menu 6) terlebih dahulu.' },
+        { key: 'posttest', label: '5. Post-Test', unlocked: isGuru || prog?.canAccessPosttest, done: prog?.isPosttestDone, lockReason: 'Wajib mengumpulkan Asesmen Sumatif terlebih dahulu.' }
+      ];
+
+      const activeStage = stages.find(s => s.key === state.subTabMenu4) || stages[0];
+
+      return `
+        <div class="space-y-6">
+          <!-- Stepper 5 Tahap -->
+          <div class="bg-white p-2 rounded-2xl border border-slate-200 grid grid-cols-1 sm:grid-cols-5 gap-2">
+            ${stages.map(st => {
+              const isSelected = state.subTabMenu4 === st.key;
+              return `
+                <button onclick="window.setSubTabMenu4('${st.key}')" class="p-3 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition ${isSelected ? 'bg-indigo-600 text-white shadow' : 'bg-slate-50 text-slate-700 hover:bg-slate-100'}">
+                  <span class="truncate">${st.label}</span>
+                  ${!st.unlocked ? '<i data-lucide="lock" class="w-4 h-4 text-amber-500 shrink-0"></i>' : (st.done ? '<i data-lucide="check-circle" class="w-4 h-4 text-emerald-400 shrink-0"></i>' : '')}
+                </button>
+              `;
+            }).join('')}
+          </div>
+
+          ${!activeStage.unlocked ? `
+            <div class="bg-white p-8 rounded-2xl border-2 border-amber-200 text-center max-w-xl mx-auto space-y-3">
+              <i data-lucide="lock" class="w-12 h-12 text-amber-500 mx-auto"></i>
+              <h3 class="font-bold text-lg text-slate-900">${activeStage.label} Terkunci</h3>
+              <p class="text-xs text-slate-600">${activeStage.lockReason}</p>
+            </div>
+          ` : renderStage4Detail(activeStage.key, isGuru, prog)}
+        </div>
+      `;
+    }
+
+    function renderStage4Detail(stageKey, isGuru, prog) {
+      if (stageKey === 'modul') {
+        const mod = state.classData.learningFlow.module || {};
+        const formQs = state.classData.assessments.formatif || [];
+        const formSub = state.classData.assessmentSubmissions.find(s => s.studentId === state.userProfile.uid && s.type === 'formatif');
+
+        return `
+          <div class="space-y-6">
+            <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+              <div class="flex flex-wrap justify-between items-center gap-2 border-b pb-3">
+                <div>
+                  <h3 class="font-bold text-lg">Modul Pembelajaran Digital</h3>
+                  <p class="text-xs text-slate-500">Pelajari materi di bawah ini lalu kerjakan Latihan/Asesmen Formatif di bagian bawah halaman ini.</p>
+                </div>
+                ${!isGuru ? `
+                  <button onclick="window.markModuleRead()" class="px-4 py-2 rounded-xl text-xs font-bold ${prog?.isModuleRead ? 'bg-emerald-100 text-emerald-800' : 'bg-emerald-600 text-white'}">
+                    ${prog?.isModuleRead ? '✓ Modul Selesai Dipelajari' : 'Tandai Modul Selesai Dipelajari'}
+                  </button>
+                ` : ''}
+              </div>
+              ${isGuru ? `
+                <input id="mod-title" type="text" placeholder="Judul Modul..." value="${esc(mod.title || '')}" class="w-full px-3.5 py-2 border rounded-xl text-sm" />
+                <textarea id="mod-text" rows="5" placeholder="Isi ringkasan materi modul..." class="w-full p-3.5 border rounded-xl text-sm">${esc(mod.text || '')}</textarea>
+                <button onclick="window.saveModuleContent()" class="px-5 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Simpan Modul</button>
+              ` : `
+                <h4 class="font-bold text-base text-indigo-900">${esc(mod.title || 'Materi Pembelajaran')}</h4>
+                <div class="p-4 bg-slate-50 rounded-xl border text-sm whitespace-pre-wrap leading-relaxed">${esc(mod.text || 'Guru belum menambahkan materi modul.')}</div>
+              `}
+            </div>
+
+            <!-- Asesmen / Latihan Formatif di dalam Modul -->
+            ${renderQuizBox('formatif', 'Asesmen / Latihan Formatif (Di Dalam Modul)', formQs, isGuru, formSub)}
+          </div>
+        `;
+      }
+
+      const titles = {
+        diagnostik: 'Asesmen Diagnostik Kognitif',
+        pretest: 'Pre-Test Pembelajaran',
+        sumatif: 'Asesmen Sumatif (Syarat Lulus KKM ≥ 75)',
+        posttest: 'Post-Test Akhir Pembelajaran'
+      };
+
+      const questions = stageKey === 'pretest'
+        ? (state.classData.learningFlow.pretest || [])
+        : stageKey === 'posttest'
+          ? (state.classData.learningFlow.posttest || [])
+          : (state.classData.assessments[stageKey] || []);
+
+      const existingSub = (stageKey === 'pretest' || stageKey === 'posttest')
+        ? state.classData.flowProgress.find(f => f.studentId === state.userProfile.uid && f[`${stageKey}Done`])
+        : state.classData.assessmentSubmissions.find(s => s.studentId === state.userProfile.uid && s.type === stageKey);
+
+      return renderQuizBox(stageKey, titles[stageKey], questions, isGuru, existingSub);
+    }
+
+    function renderQuizBox(quizKey, title, questions, isGuru, existingSub) {
+      return `
+        <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-5">
+          <div class="border-b pb-3 flex justify-between items-center">
+            <div>
+              <h3 class="font-bold text-lg text-slate-900">${esc(title)}</h3>
+              <p class="text-xs text-slate-500">Jumlah Soal: ${questions.length} butir</p>
+            </div>
+          </div>
+
+          ${isGuru ? `
+            <div class="p-4 bg-slate-50 rounded-xl border space-y-3">
+              <div class="text-xs font-bold uppercase text-slate-700">Tambah Soal Baru (${esc(quizKey.toUpperCase())})</div>
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <select id="q-type-${quizKey}" class="px-3 py-2 border rounded-xl text-xs bg-white">
+                  <option value="pg">Pilihan Ganda</option>
+                  <option value="bs">Benar / Salah</option>
+                  <option value="isian">Isian Singkat</option>
+                  <option value="esai">Uraian / Esai</option>
+                </select>
+                <input id="q-weight-${quizKey}" type="number" value="25" placeholder="Bobot" class="px-3 py-2 border rounded-xl text-xs bg-white" />
+                <input id="q-key-${quizKey}" type="text" placeholder="Kunci Jawaban" class="px-3 py-2 border rounded-xl text-xs bg-white" />
+              </div>
+              <textarea id="q-text-${quizKey}" rows="2" placeholder="Tuliskan pertanyaan soal..." class="w-full p-2.5 border rounded-xl text-xs bg-white"></textarea>
+              <div class="grid grid-cols-2 gap-2">
+                <input id="q-opt0-${quizKey}" type="text" placeholder="Opsi A (jika PG)" class="px-3 py-1.5 border rounded-lg text-xs bg-white" />
+                <input id="q-opt1-${quizKey}" type="text" placeholder="Opsi B (jika PG)" class="px-3 py-1.5 border rounded-lg text-xs bg-white" />
+                <input id="q-opt2-${quizKey}" type="text" placeholder="Opsi C (jika PG)" class="px-3 py-1.5 border rounded-lg text-xs bg-white" />
+                <input id="q-opt3-${quizKey}" type="text" placeholder="Opsi D (jika PG)" class="px-3 py-1.5 border rounded-lg text-xs bg-white" />
+              </div>
+              <button onclick="window.addQuizQuestion('${quizKey}')" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">+ Simpan Soal</button>
+            </div>
+
+            <div class="space-y-2">
+              ${questions.map((q, i) => `
+                <div class="p-3.5 border rounded-xl flex justify-between items-start text-xs">
+                  <div>
+                    <strong>${i + 1}. [${q.type.toUpperCase()} • ${q.weight} poin]</strong> ${esc(q.question)}
+                    <div class="text-emerald-700 font-semibold mt-1">Kunci: ${esc(q.correctAnswer)}</div>
+                  </div>
+                  <button onclick="window.deleteQuizQuestion('${quizKey}', '${q.id}')" class="text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                </div>
+              `).join('')}
+            </div>
+          ` : existingSub ? renderQuizResultBreakdown(title, questions, existingSub, quizKey) : questions.length === 0 ? `
+            <p class="text-xs text-slate-500 italic">Guru belum menambahkan butir soal pada tahapan ini.</p>
+          ` : `
+            <form onsubmit="window.submitQuizAnswers(event, '${quizKey}')" class="space-y-4">
+              ${questions.map((q, idx) => `
+                <div class="p-4 border rounded-xl space-y-2.5">
+                  <div class="font-bold text-sm text-slate-900">${idx + 1}. ${esc(q.question)} <span class="text-xs text-slate-400">(${q.weight} poin)</span></div>
+                  ${q.type === 'pg' ? `
+                    <div class="space-y-1.5">
+                      ${(q.options || []).filter(Boolean).map(opt => `
+                        <label class="flex items-center gap-2 p-2.5 border rounded-lg text-xs cursor-pointer hover:bg-slate-50">
+                          <input type="radio" name="ans_${q.id}" value="${esc(opt)}" required />
+                          <span>${esc(opt)}</span>
+                        </label>
+                      `).join('')}
+                    </div>
+                  ` : q.type === 'bs' ? `
+                    <div class="flex gap-3">
+                      ${['Benar', 'Salah'].map(opt => `
+                        <label class="flex items-center gap-2 p-2.5 border rounded-lg text-xs cursor-pointer">
+                          <input type="radio" name="ans_${q.id}" value="${opt}" required />
+                          <span>${opt}</span>
+                        </label>
+                      `).join('')}
+                    </div>
+                  ` : `
+                    <textarea name="ans_${q.id}" rows="2" required placeholder="Tuliskan jawaban Anda..." class="w-full p-2.5 border rounded-xl text-sm"></textarea>
+                  `}
+                </div>
+              `).join('')}
+              <button type="submit" class="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs shadow-md">
+                Kumpulkan & Lihat Hasil
+              </button>
+            </form>
+          `}
+        </div>
+      `;
+    }
+
+    function renderQuizResultBreakdown(title, questions, sub, quizKey) {
+      const score = sub.confirmedScore ?? sub.aiScore ?? sub[`${quizKey}Score`] ?? 0;
+      const ansMap = sub.answers || sub[`${quizKey}Answers`] || {};
+      const analysisMap = sub.aiAnalysis || sub[`${quizKey}Analysis`] || {};
+
+      return `
+        <div class="space-y-4">
+          <div class="p-5 bg-emerald-50 border border-emerald-200 rounded-2xl flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <span class="px-3 py-1 bg-emerald-600 text-white rounded-full text-xs font-bold">SUDAH DIKUMPULKAN</span>
+              <h4 class="font-bold text-base text-emerald-950 mt-2">Hasil ${esc(title)}</h4>
+            </div>
+            <div class="text-right">
+              <div class="text-xs text-emerald-700 font-semibold">Nilai Anda</div>
+              <div class="text-3xl font-extrabold text-emerald-700">${score}</div>
+            </div>
+          </div>
+
+          <div class="space-y-2.5">
+            <h5 class="font-bold text-xs uppercase text-slate-600">Rincian Jawaban Benar / Salah per Butir Soal:</h5>
+            ${questions.map((q, idx) => {
+              const userAns = ansMap[q.id] || '-';
+              const info = analysisMap[q.id];
+              const isCorrect = info ? info.status === 'Benar' : userAns.trim().toLowerCase() === (q.correctAnswer || '').trim().toLowerCase();
+              return `
+                <div class="p-3.5 rounded-xl border ${isCorrect ? 'border-emerald-200 bg-emerald-50/40' : 'border-red-200 bg-red-50/40'} text-xs space-y-1">
+                  <div class="flex justify-between font-bold">
+                    <span>${idx + 1}. ${esc(q.question)}</span>
+                    <span class="${isCorrect ? 'text-emerald-700' : 'text-red-700'}">${info?.status || (isCorrect ? 'BENAR' : 'SALAH')}</span>
+                  </div>
+                  <div>Jawaban Anda: <strong>${esc(userAns)}</strong></div>
+                  <div class="text-slate-600">Kunci / Catatan: ${esc(info?.note || q.correctAnswer)}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 5: AI TUTOR & AI PENILAI JAWABAN SISWA
+    // =========================================================================
+    function renderMenu5AITutorPenilai(currentClass, isGuru) {
+      const myChats = state.classData.aiChats.filter(c => c.studentId === state.userProfile.uid);
+      return `
+        <div class="space-y-6">
+          <div class="bg-white p-2 rounded-2xl border border-slate-200 flex gap-2">
+            <button onclick="window.setSubTabMenu5('tutor')" class="flex-1 py-2.5 px-4 rounded-xl text-xs font-bold ${state.subTabMenu5 === 'tutor' ? 'bg-indigo-600 text-white' : 'text-slate-600'}">
+              1. AI Tutor Pembimbing Siswa
+            </button>
+            <button onclick="window.setSubTabMenu5('penilai')" class="flex-1 py-2.5 px-4 rounded-xl text-xs font-bold ${state.subTabMenu5 === 'penilai' ? 'bg-indigo-600 text-white' : 'text-slate-600'}">
+              2. AI Penilai Jawaban & Rubrik Otomatis
+            </button>
+          </div>
+
+          ${state.subTabMenu5 === 'tutor' ? `
+            <div class="bg-white rounded-2xl border border-slate-200 flex flex-col h-[500px]">
+              <div class="p-4 border-b bg-slate-50 rounded-t-2xl font-bold text-sm flex items-center gap-2">
+                <i data-lucide="brain" class="w-5 h-5 text-indigo-600"></i>
+                <span>AI Tutor Interaktif — ${esc(currentClass.subject)}</span>
+              </div>
+              <div class="flex-1 overflow-y-auto p-4 space-y-3">
+                ${myChats.length === 0 ? `<p class="text-xs text-slate-400 text-center py-12">Tanyakan konsep materi kepada AI Tutor. AI akan membimbing langkah demi langkah.</p>` : ''}
+                ${myChats.map(c => `
+                  <div class="space-y-2">
+                    <div class="flex justify-end"><div class="bg-indigo-600 text-white px-4 py-2 rounded-2xl text-xs max-w-[80%]">${esc(c.question)}</div></div>
+                    <div class="flex justify-start"><div class="bg-slate-100 text-slate-800 px-4 py-2.5 rounded-2xl text-xs max-w-[85%] whitespace-pre-wrap border">${esc(c.answer)}</div></div>
+                  </div>
+                `).join('')}
+              </div>
+              <form onsubmit="window.askAITutor(event)" class="p-3 border-t flex gap-2">
+                <input id="ai-tutor-input" type="text" required placeholder="Ketik pertanyaan atau konsep yang sulit..." class="flex-1 px-4 py-2 border rounded-xl text-xs" />
+                <button type="submit" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Kirim</button>
+              </form>
+            </div>
+          ` : `
+            <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+              <div>
+                <h3 class="font-bold text-base text-slate-900">AI Penilai Jawaban Siswa (Evaluasi Uraian, Analisis & Perhitungan)</h3>
+                <p class="text-xs text-slate-500">Masukkan pertanyaan/soal, kunci atau rubrik penilaian, serta jawaban siswa untuk mendapatkan skor rekomendasi, analisis ketepatan konsep, dan deteksi miskonsepsi secara instan.</p>
+              </div>
+              <form onsubmit="window.runAIGrader(event)" class="space-y-3">
+                <div>
+                  <label class="block text-xs font-bold mb-1">Pertanyaan / Soal *</label>
+                  <textarea id="ai-grade-q" rows="2" required placeholder="Tuliskan soal uraian atau studi kasus..." class="w-full p-3 border rounded-xl text-xs"></textarea>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold mb-1">Kunci Jawaban / Rubrik Penilaian *</label>
+                  <textarea id="ai-grade-rubric" rows="2" required placeholder="Tuliskan kriteria jawaban benar, rumus, atau poin kunci..." class="w-full p-3 border rounded-xl text-xs"></textarea>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold mb-1">Jawaban Peserta Didik *</label>
+                  <textarea id="ai-grade-ans" rows="3" required placeholder="Tempelkan jawaban siswa yang akan dinilai..." class="w-full p-3 border rounded-xl text-xs"></textarea>
+                </div>
+                <button type="submit" class="px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs">
+                  ${state.aiGradingLoading ? 'AI Sedang Menilai...' : 'Analisis & Nilai Jawaban dengan AI'}
+                </button>
+              </form>
+              ${state.aiGradingResult ? `
+                <div class="p-4 bg-indigo-50 border border-indigo-200 rounded-xl text-xs space-y-2">
+                  <div class="font-extrabold text-sm text-indigo-900">Skor Rekomendasi AI: ${state.aiGradingResult.score} / 100 (${esc(state.aiGradingResult.status)})</div>
+                  <div><strong>Umpan Balik Akademik:</strong> ${esc(state.aiGradingResult.feedback)}</div>
+                  <div><strong>Analisis Miskonsepsi:</strong> ${esc(state.aiGradingResult.misconception)}</div>
+                </div>
+              ` : ''}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 6: LKPD (MEMUAT LKPD, SIMULASI PHET, DAN PENGUMPULAN TUGAS)
+    // =========================================================================
+    function renderMenu6LKPD(currentClass, isGuru, prog) {
+      if (!isGuru && prog && !prog.canAccessLKPD) {
+        return `
+          <div class="bg-white p-8 rounded-2xl border-2 border-amber-200 text-center max-w-xl mx-auto space-y-3">
+            <i data-lucide="lock" class="w-12 h-12 text-amber-500 mx-auto"></i>
+            <h2 class="text-lg font-bold">LKPD Terkunci</h2>
+            <p class="text-xs text-slate-600">Anda wajib menyelesaikan <strong>Modul Pembelajaran & Latihan Formatif (Menu 4)</strong> terlebih dahulu sebelum mengerjakan LKPD.</p>
+            <button onclick="window.setActiveMenu(4)" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Kembali ke Modul & Formatif</button>
+          </div>
+        `;
+      }
+
+      const lkpd = state.classData.lkpd;
+      const mySub = state.classData.lkpdSubmissions.find(s => s.studentId === state.userProfile.uid);
+
+      return `
+        <div class="space-y-6">
+          <!-- A. Petunjuk & Struktur LKPD -->
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+            <h2 class="font-bold text-lg text-slate-900 border-b pb-2">A. Lembar Kerja Peserta Didik (LKPD)</h2>
+            ${isGuru ? `
+              <input id="lkpd-title" type="text" placeholder="Judul LKPD..." value="${esc(lkpd.title || '')}" class="w-full px-3.5 py-2 border rounded-xl text-sm" />
+              <textarea id="lkpd-steps" rows="3" placeholder="Tujuan & Langkah Kerja LKPD..." class="w-full p-3 border rounded-xl text-xs">${esc(lkpd.steps || '')}</textarea>
+              <input id="lkpd-sim-url" type="url" placeholder="URL Simulasi PhET (HTML5)..." value="${esc(lkpd.simUrl || '')}" class="w-full px-3 py-2 border rounded-xl text-xs" />
+              <button onclick="window.saveLKPDConfig()" class="px-5 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Simpan Perangkat LKPD & Simulasi</button>
+            ` : `
+              <h3 class="font-bold text-base text-indigo-900">${esc(lkpd.title || 'LKPD Eksperimen & Analisis')}</h3>
+              <div class="p-4 bg-slate-50 rounded-xl border text-xs whitespace-pre-wrap">${esc(lkpd.steps || 'Ikuti simulasi di bawah ini dan tuliskan hasil pengamatan serta kesimpulan Anda.')}</div>
+            `}
+          </div>
+
+          <!-- B. Simulasi PhET -->
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-3">
+            <div class="flex justify-between items-center">
+              <h2 class="font-bold text-base">B. Simulasi Virtual PhET</h2>
+              ${lkpd.simUrl ? `<a href="${esc(lkpd.simUrl)}" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 bg-slate-100 rounded-lg text-xs font-semibold">Buka di Tab Baru</a>` : ''}
+            </div>
+            ${lkpd.simUrl ? `<iframe src="${esc(lkpd.simUrl)}" class="w-full h-[420px] rounded-xl border" allowfullscreen></iframe>` : '<p class="text-xs text-slate-400">Tidak ada simulasi disematkan.</p>'}
+          </div>
+
+          <!-- C. Pengumpulan Tugas LKPD -->
+          ${!isGuru ? `
+            <form onsubmit="window.submitLKPD(event)" class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+              <h2 class="font-bold text-base border-b pb-2">C. Lembar Jawaban & Pengumpulan LKPD</h2>
+              ${mySub ? `<div class="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-bold text-emerald-800">Status: ${esc(mySub.status)} ${mySub.score !== undefined ? `(Nilai: ${mySub.score})` : ''}</div>` : ''}
+              <div>
+                <label class="block text-xs font-bold mb-1">Hasil Pengamatan & Analisis Simulasi *</label>
+                <textarea id="lkpd-ans-obs" rows="3" required class="w-full p-3 border rounded-xl text-sm">${esc(mySub?.obsRows || '')}</textarea>
+              </div>
+              <div>
+                <label class="block text-xs font-bold mb-1">Kesimpulan Kegiatan *</label>
+                <textarea id="lkpd-ans-conc" rows="2" required class="w-full p-3 border rounded-xl text-sm">${esc(mySub?.conclusion || '')}</textarea>
+              </div>
+              <button type="submit" class="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-md">
+                KUMPULKAN LKPD
+              </button>
+            </form>
+          ` : `
+            <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-3">
+              <h2 class="font-bold text-base">C. Pengumpulan & Penilaian LKPD Siswa (${state.classData.lkpdSubmissions.length})</h2>
+              ${state.classData.lkpdSubmissions.map(sub => `
+                <div class="p-4 border rounded-xl text-xs space-y-2">
+                  <div class="flex justify-between font-bold"><span>${esc(sub.studentName)}</span><span class="text-emerald-700">${esc(sub.status)}</span></div>
+                  <div class="bg-slate-50 p-2.5 rounded"><strong>Pengamatan:</strong> ${esc(sub.obsRows)}<br><strong>Kesimpulan:</strong> ${esc(sub.conclusion)}</div>
+                  <div class="flex gap-2">
+                    <input id="lkpd-grade-${sub.id}" type="number" value="${sub.score ?? ''}" placeholder="Nilai (0-100)" class="w-28 px-2.5 py-1.5 border rounded-lg" />
+                    <button onclick="window.gradeLKPD('${sub.id}')" class="px-3.5 py-1.5 bg-indigo-600 text-white rounded-lg font-semibold">Simpan Nilai</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 7: ZOOM DAN TEMPAT DISKUSI
+    // =========================================================================
+    function renderMenu7ZoomDiskusi(currentClass, isGuru) {
+      return `
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-5 bg-white p-5 rounded-2xl border border-slate-200 space-y-4 h-fit">
+            <h2 class="font-bold text-base text-blue-700">A. Pertemuan Daring (Zoom Meeting)</h2>
+            ${isGuru ? `
+              <form onsubmit="window.addZoomMeeting(event)" class="space-y-2.5 bg-slate-50 p-3.5 rounded-xl border">
+                <input id="zm-topic" type="text" required placeholder="Topik Pertemuan..." class="w-full px-3 py-2 border rounded-lg text-xs bg-white" />
+                <input id="zm-date" type="datetime-local" required class="w-full px-3 py-2 border rounded-lg text-xs bg-white" />
+                <input id="zm-url" type="url" required placeholder="Tautan Zoom (https://zoom.us/j/...)" class="w-full px-3 py-2 border rounded-lg text-xs bg-white" />
+                <button type="submit" class="w-full py-2 bg-blue-600 text-white rounded-lg text-xs font-bold">+ Jadwalkan Zoom</button>
+              </form>
+            ` : ''}
+            <div class="space-y-2.5">
+              ${state.classData.zoomMeetings.map(zm => `
+                <div class="p-3.5 border rounded-xl text-xs space-y-2">
+                  <div class="font-bold text-sm">${esc(zm.topic)}</div>
+                  <div class="text-slate-500">${new Date(zm.date).toLocaleString('id-ID')}</div>
+                  <a href="${esc(zm.joinUrl)}" target="_blank" rel="noopener noreferrer" class="block text-center py-2 bg-blue-600 text-white rounded-lg font-bold">Gabung Zoom Meeting</a>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="lg:col-span-7 bg-white p-5 rounded-2xl border border-slate-200 space-y-4">
+            <h2 class="font-bold text-base text-indigo-700">B. Tempat Diskusi & Tanya Jawab Kelas</h2>
+            <form onsubmit="window.createDiscussionPost(event)" class="space-y-2">
+              <textarea id="disc-text" rows="2" required placeholder="Tulis pertanyaan atau diskusi..." class="w-full p-3 border rounded-xl text-xs"></textarea>
+              <button type="submit" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Kirim Diskusi</button>
+            </form>
+            <div class="space-y-3 max-h-[420px] overflow-y-auto">
+              ${state.classData.discussions.map(p => `
+                <div class="p-3.5 border rounded-xl text-xs space-y-1.5">
+                  <div class="font-bold text-slate-900">${esc(p.authorName)} <span class="text-slate-400 font-normal">(${esc(p.authorRole)})</span></div>
+                  <p class="text-slate-700">${esc(p.content)}</p>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 8: REMEDIAL DAN PENGAYAAN (SYARAT NILAI SUMATIF < 75 ATAU >= 75)
+    // =========================================================================
+    function renderMenu8RemedialPengayaan(currentClass, isGuru, prog) {
+      const kkm = state.classData.cptp.kkm || 75;
+      const re = state.classData.remedialEnrichment || {};
+
+      if (!isGuru) {
+        if (!prog?.isSumDone) {
+          return `
+            <div class="bg-white p-8 rounded-2xl border-2 border-amber-200 text-center max-w-xl mx-auto space-y-3">
+              <i data-lucide="lock" class="w-12 h-12 text-amber-500 mx-auto"></i>
+              <h2 class="text-lg font-bold">Remedial & Pengayaan Terkunci</h2>
+              <p class="text-xs text-slate-600">Anda wajib menyelesaikan <strong>Asesmen Sumatif</strong> terlebih dahulu untuk menentukan akses Remedial (&lt; ${kkm}) atau Pengayaan (≥ ${kkm} setelah Post-Test).</p>
+            </div>
+          `;
+        }
+
+        const score = prog.finalSumScore;
+        const isTuntas = score >= kkm;
+
+        if (isTuntas && !prog.isPosttestDone) {
+          return `
+            <div class="bg-white p-8 rounded-2xl border-2 border-amber-200 text-center max-w-xl mx-auto space-y-3">
+              <i data-lucide="lock" class="w-12 h-12 text-amber-500 mx-auto"></i>
+              <h2 class="text-lg font-bold">Pengayaan Menunggu Post-Test</h2>
+              <p class="text-xs text-slate-600">Nilai Sumatif Anda <strong>${score}</strong> (Tuntas ≥ ${kkm}). Silakan selesaikan tahap terakhir <strong>Post-Test (Menu 4)</strong> terlebih dahulu untuk membuka program Pengayaan.</p>
+              <button onclick="window.setActiveMenu(4)" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Kerjakan Post-Test</button>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+            <div class="p-5 rounded-2xl ${isTuntas ? 'bg-emerald-50 border border-emerald-200' : 'bg-amber-50 border border-amber-200'}">
+              <span class="px-3 py-1 rounded-full text-xs font-extrabold ${isTuntas ? 'bg-emerald-600 text-white' : 'bg-amber-600 text-white'}">
+                ${isTuntas ? 'PENGAYAAN TERBUKA (NILAI ≥ 75)' : 'REMEDIAL TERBUKA (NILAI < 75)'}
+              </span>
+              <h3 class="font-bold text-lg mt-2">Nilai Sumatif Anda: ${score} (KKM: ${kkm})</h3>
+              <p class="text-xs text-slate-600 mt-1">
+                ${isTuntas ? 'Dashboard Pengayaan aktif untuk Anda. Dashboard Remedial terkunci karena Anda sudah tuntas.' : 'Dashboard Remedial aktif untuk Anda pada pertemuan berikutnya. Dashboard Pengayaan terkunci.'}
+              </p>
+            </div>
+            <div class="p-4 bg-slate-50 rounded-xl border text-xs whitespace-pre-wrap leading-relaxed">
+              <strong>${isTuntas ? 'Materi & Tantangan Pengayaan:' : 'Materi & Latihan Remedial:'}</strong>\n${esc(isTuntas ? (re.enrichmentMaterial || 'Belum ada materi pengayaan.') : (re.remedialMaterial || 'Belum ada materi remedial.'))}
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+          <h2 class="font-bold text-lg">Pengaturan Program Remedial (&lt; ${kkm}) & Pengayaan (≥ ${kkm})</h2>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-xs font-bold text-amber-800 mb-1">Materi & Tugas Remedial (Pertemuan Berikutnya)</label>
+              <textarea id="re-rem" rows="4" class="w-full p-3 border rounded-xl text-xs">${esc(re.remedialMaterial || '')}</textarea>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-emerald-800 mb-1">Materi & Eksplorasi Pengayaan (Setelah Post-Test)</label>
+              <textarea id="re-enr" rows="4" class="w-full p-3 border rounded-xl text-xs">${esc(re.enrichmentMaterial || '')}</textarea>
+            </div>
+          </div>
+          <button onclick="window.saveRemedialEnrichment()" class="px-5 py-2.5 bg-indigo-600 text-white rounded-xl text-xs font-bold">Simpan Materi Tindak Lanjut</button>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // MENU 9: NILAI SISWA + GRAFIK VISUALISASI HASIL SISWA
+    // =========================================================================
+    function getGradeRows(currentClass, isGuru) {
+      const kkm = state.classData.cptp.kkm || 75;
+      const students = currentClass.students || [];
+      const list = isGuru ? students : students.filter(s => s.uid === state.userProfile.uid);
+
+      return list.map(st => {
+        const diag = state.classData.assessmentSubmissions.find(s => s.studentId === st.uid && s.type === 'diagnostik');
+        const flow = state.classData.flowProgress.find(f => f.studentId === st.uid);
+        const lkpd = state.classData.lkpdSubmissions.find(l => l.studentId === st.uid);
+        const form = state.classData.assessmentSubmissions.find(s => s.studentId === st.uid && s.type === 'formatif');
+        const sum = state.classData.assessmentSubmissions.find(s => s.studentId === st.uid && s.type === 'sumatif');
+
+        const diagVal = diag ? (diag.confirmedScore ?? diag.aiScore ?? 0) : null;
+        const preVal = flow?.pretestScore ?? null;
+        const formVal = form ? (form.confirmedScore ?? form.aiScore ?? 0) : null;
+        const lkpdVal = lkpd?.score ?? null;
+        const sumVal = sum ? (sum.confirmedScore ?? sum.aiScore ?? 0) : null;
+        const postVal = flow?.posttestScore ?? null;
+
+        return {
+          uid: st.uid,
+          name: st.name,
+          diagnostik: diagVal,
+          pretest: preVal,
+          formatif: formVal,
+          lkpd: lkpdVal,
+          sumatif: sumVal,
+          posttest: postVal,
+          status: sumVal === null ? 'Proses' : sumVal >= kkm ? 'TUNTAS' : 'REMEDIAL'
+        };
+      });
+    }
+
+    function renderMenu9NilaiSiswa(currentClass, isGuru) {
+      const rows = getGradeRows(currentClass, isGuru);
+      return `
+        <div class="space-y-6">
+          <!-- Grafik Perkembangan & Perbandingan Nilai -->
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-3">
+            <div class="flex justify-between items-center">
+              <div>
+                <h2 class="font-bold text-lg text-slate-900">Grafik Capaian & Perkembangan Hasil Belajar Siswa</h2>
+                <p class="text-xs text-slate-500">Visualisasi perbandingan Diagnostik, Pre-Test, Formatif, LKPD, Asesmen Sumatif, dan Post-Test.</p>
+              </div>
+            </div>
+            <div class="h-72 w-full">
+              <canvas id="grades-chart-canvas"></canvas>
+            </div>
+          </div>
+
+          <!-- Tabel Rekap Nilai -->
+          <div class="bg-white p-6 rounded-2xl border border-slate-200 space-y-4">
+            <h3 class="font-bold text-base">Tabel Rekap Nilai Lengkap</h3>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr class="bg-slate-100">
+                    <th class="p-3">Nama Peserta Didik</th>
+                    <th class="p-3">Diagnostik</th>
+                    <th class="p-3">Pre-Test</th>
+                    <th class="p-3">Formatif</th>
+                    <th class="p-3">LKPD</th>
+                    <th class="p-3">Sumatif</th>
+                    <th class="p-3">Post-Test</th>
+                    <th class="p-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y">
+                  ${rows.map(r => `
+                    <tr>
+                      <td class="p-3 font-bold">${esc(r.name)}</td>
+                      <td class="p-3">${r.diagnostik ?? '-'}</td>
+                      <td class="p-3">${r.pretest ?? '-'}</td>
+                      <td class="p-3">${r.formatif ?? '-'}</td>
+                      <td class="p-3">${r.lkpd ?? '-'}</td>
+                      <td class="p-3 font-bold text-indigo-700">${r.sumatif ?? '-'}</td>
+                      <td class="p-3">${r.posttest ?? '-'}</td>
+                      <td class="p-3"><span class="px-2 py-0.5 rounded-full font-bold text-[10px] ${r.status === 'TUNTAS' ? 'bg-emerald-100 text-emerald-800' : r.status === 'REMEDIAL' ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-600'}">${r.status}</span></td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderGradeChart(currentClass) {
+      const canvas = document.getElementById('grades-chart-canvas');
+      if (!canvas) return;
+      if (gradeChartInstance) gradeChartInstance.destroy();
+
+      const isGuru = state.userProfile.role === 'guru';
+      const rows = getGradeRows(currentClass, isGuru);
+      const labels = ['Diagnostik', 'Pre-Test', 'Formatif', 'LKPD', 'Sumatif', 'Post-Test'];
+
+      const datasets = rows.map((r, idx) => {
+        const colors = ['#4f46e5', '#0ea5e9', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6'];
+        const c = colors[idx % colors.length];
+        return {
+          label: r.name,
+          data: [r.diagnostik || 0, r.pretest || 0, r.formatif || 0, r.lkpd || 0, r.sumatif || 0, r.posttest || 0],
+          backgroundColor: c + '33',
+          borderColor: c,
+          borderWidth: 2,
+          tension: 0.3
+        };
+      });
+
+      gradeChartInstance = new Chart(canvas, {
+        type: rows.length > 1 ? 'bar' : 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: { y: { beginAtZero: true, max: 100 } }
+        }
+      });
+    }
+
+    // =========================================================================
+    // MENU 10: LAPORAN PEMBELAJARAN (REKAP PORTAL AKADEMIK SIAP CETAK/PDF)
+    // =========================================================================
+    function renderMenu10Laporan(currentClass, isGuru) {
+      const rows = getGradeRows(currentClass, isGuru);
+      return `
+        <div class="space-y-6">
+          <div class="bg-white p-5 rounded-2xl border border-slate-200 flex justify-between items-center no-print">
+            <div>
+              <h2 class="font-bold text-base">Laporan Pembelajaran Terpadu</h2>
+              <p class="text-xs text-slate-500">Dokumen rekapitulasi resmi seluruh aktivitas belajar siswa (presensi, ketercapaian CP/TP, nilai asesmen, LKPD, hingga status ketuntasan) yang siap dicetak atau disimpan sebagai PDF.</p>
+            </div>
+            <button onclick="window.print()" class="px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold flex items-center gap-2">
+              <i data-lucide="printer" class="w-4 h-4"></i> Cetak / Simpan PDF
+            </button>
+          </div>
+
+          <div class="bg-white p-6 md:p-8 rounded-2xl border border-slate-200 space-y-5">
+            <div class="border-b-2 border-slate-900 pb-4">
+              <div class="text-xs font-bold uppercase text-indigo-600">Laporan Hasil Belajar EduSphere LMS</div>
+              <h3 class="text-xl font-extrabold text-slate-900 mt-1">${esc(currentClass.subject)} — ${esc(currentClass.className)}</h3>
+              <p class="text-xs text-slate-600">Jenjang: ${esc(currentClass.level)} • Semester: ${esc(currentClass.semester)} • Guru: ${esc(currentClass.teacherName)}</p>
+            </div>
+
+            <div class="space-y-3">
+              ${rows.map(r => {
+                const hadirCount = state.classData.attendance.filter(a => a.studentId === r.uid && a.status === 'HADIR').length;
+                return `
+                  <div class="p-4 border rounded-xl text-xs space-y-2">
+                    <div class="flex justify-between items-center font-bold text-sm">
+                      <span>${esc(r.name)}</span>
+                      <span class="px-2.5 py-0.5 rounded-full text-xs ${r.status === 'TUNTAS' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">${r.status}</span>
+                    </div>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-50 p-3 rounded-lg">
+                      <div>Kehadiran: <strong>${hadirCount}x Hadir</strong></div>
+                      <div>Diagnostik / Pre-Test: <strong>${r.diagnostik ?? '-'} / ${r.pretest ?? '-'}</strong></div>
+                      <div>Formatif / LKPD: <strong>${r.formatif ?? '-'} / ${r.lkpd ?? '-'}</strong></div>
+                      <div>Sumatif / Post-Test: <strong>${r.sumatif ?? '-'} / ${r.posttest ?? '-'}</strong></div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 6. EVENT HANDLERS GLOBAL (WINDOW BINDINGS)
+    // =========================================================================
+    window.setAuthMode = (mode) => { state.authMode = mode; renderApp(); };
+    window.setRole = (role) => { state.selectedRole = role; renderApp(); };
+
+    window.handleAuthSubmit = async (e) => {
+      e.preventDefault();
+      if (!state.authFormDraft.name.trim() || !state.authFormDraft.email.trim()) {
+        showToast("Nama lengkap dan email wajib diisi.", "error");
+        return;
+      }
+      state.isSubmittingAuth = true;
+      renderApp();
+
+      const uid = 'usr_' + state.authFormDraft.email.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+      const profile = {
+        uid,
+        name: state.authFormDraft.name.trim(),
+        email: state.authFormDraft.email.trim().toLowerCase(),
+        role: state.selectedRole,
+        institution: state.authFormDraft.inst.trim() || 'Satuan Pendidikan'
+      };
+
+      try {
+        if (isSupabaseConnected && supabase) {
+          await supabase.from('lms_users').upsert({
+            id: uid,
+            name: profile.name,
+            email: profile.email,
+            role: profile.role,
+            institution: profile.institution
+          });
+          await fetchSupabaseClasses();
+        }
+        state.userProfile = profile;
+        localStorage.setItem('edusphere_user_profile', JSON.stringify(profile));
+        showToast(`Selamat datang, ${profile.name}!`, "success");
+      } catch (err) {
+        state.userProfile = profile;
+        localStorage.setItem('edusphere_user_profile', JSON.stringify(profile));
+      } finally {
+        state.isSubmittingAuth = false;
+        renderApp();
+      }
+    };
+
+    window.logoutUser = () => {
+      state.userProfile = null;
+      state.selectedClassId = null;
+      localStorage.removeItem('edusphere_user_profile');
+      renderApp();
+    };
+
+    window.openSupabaseModal = () => {
+      const modal = document.getElementById('modal-container');
+      modal.innerHTML = `
+        <div class="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div class="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+            <div class="flex justify-between items-center border-b pb-2">
+              <h3 class="font-bold text-base">Konfigurasi Database Supabase</h3>
+              <button onclick="document.getElementById('modal-container').innerHTML=''" class="text-slate-400">✕</button>
+            </div>
+            <p class="text-xs text-slate-600">Masukkan Project URL dan Anon Public Key Supabase Anda untuk sinkronisasi cloud real-time antar perangkat.</p>
+            <div class="space-y-3">
+              <input id="sb-url-input" type="url" value="${esc(localStorage.getItem('edusphere_sb_url') || '')}" placeholder="https://xyzcompany.supabase.co" class="w-full px-3 py-2 border rounded-xl text-xs" />
+              <input id="sb-key-input" type="text" value="${esc(localStorage.getItem('edusphere_sb_key') || '')}" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." class="w-full px-3 py-2 border rounded-xl text-xs" />
+            </div>
+            <details class="text-[11px] bg-slate-50 p-3 rounded-xl border">
+              <summary class="font-bold cursor-pointer text-indigo-700">Lihat Skema SQL Tabel Supabase (Jalankan di SQL Editor)</summary>
+              <pre class="mt-2 overflow-x-auto text-[10px] text-slate-700">create table if not exists lms_users (id text primary key, name text, email text, role text, institution text);
+create table if not exists lms_classes (id text primary key, data jsonb);
+create table if not exists lms_configs (id text primary key, class_id text, config_key text, data jsonb);
+create table if not exists lms_records (id text primary key, class_id text, collection_name text, data jsonb);</pre>
+            </details>
+            <div class="flex justify-end gap-2">
+              <button onclick="document.getElementById('modal-container').innerHTML=''" class="px-4 py-2 text-xs font-semibold text-slate-600">Tutup</button>
+              <button onclick="window.saveSupabaseCredentials()" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Hubungkan Supabase</button>
+            </div>
+          </div>
+        </div>
+      `;
+    };
+
+    window.saveSupabaseCredentials = async () => {
+      const url = document.getElementById('sb-url-input').value.trim();
+      const key = document.getElementById('sb-key-input').value.trim();
+      localStorage.setItem('edusphere_sb_url', url);
+      localStorage.setItem('edusphere_sb_key', key);
+      const ok = initSupabaseClient(url, key);
+      document.getElementById('modal-container').innerHTML = '';
+      if (ok) {
+        await fetchSupabaseClasses();
+        showToast("Berhasil terhubung ke Supabase!", "success");
+      } else {
+        showToast("Beralih ke penyimpanan lokal.", "info");
+      }
+      renderApp();
+    };
+
+    window.openCreateClassModal = () => {
+      const modal = document.getElementById('modal-container');
+      modal.innerHTML = `
+        <div class="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div class="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div class="flex justify-between items-center border-b pb-2">
+              <h3 class="font-bold text-base">Buat Kelas Pembelajaran Baru</h3>
+              <button onclick="document.getElementById('modal-container').innerHTML=''" class="text-slate-400">✕</button>
+            </div>
+            <form onsubmit="window.handleCreateClass(event)" class="space-y-3">
+              <input id="cls-subject" type="text" required placeholder="Mata Pelajaran (mis. Kimia, Ekonomi, Bahasa Indonesia)" class="w-full px-3.5 py-2 border rounded-xl text-xs" />
+              <input id="cls-name" type="text" required placeholder="Nama Kelas (mis. XI IPA 1)" class="w-full px-3.5 py-2 border rounded-xl text-xs" />
+              <select id="cls-level" class="w-full px-3.5 py-2 border rounded-xl text-xs bg-white">
+                <option>SD / MI</option><option>SMP / MTs</option><option selected>SMA / MA</option><option>SMK</option><option>Perguruan Tinggi</option>
+              </select>
+              <input id="cls-sem" type="text" value="Ganjil 2026/2027" class="w-full px-3.5 py-2 border rounded-xl text-xs" />
+              <textarea id="cls-desc" rows="2" placeholder="Deskripsi singkat kelas..." class="w-full px-3.5 py-2 border rounded-xl text-xs"></textarea>
+              <div class="flex justify-end gap-2 pt-2">
+                <button type="button" onclick="document.getElementById('modal-container').innerHTML=''" class="px-4 py-2 text-xs text-slate-600">Batal</button>
+                <button type="submit" class="px-5 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">Buat Kelas</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    };
+
+    window.handleCreateClass = async (e) => {
+      e.preventDefault();
+      const code = Math.random().toString(36).substring(2, 8).toUpperCase();
+      const id = 'cls_' + Date.now();
+      const newCls = {
+        id,
+        code,
+        subject: document.getElementById('cls-subject').value.trim(),
+        className: document.getElementById('cls-name').value.trim(),
+        level: document.getElementById('cls-level').value,
+        semester: document.getElementById('cls-sem').value.trim(),
+        description: document.getElementById('cls-desc').value.trim(),
+        teacherId: state.userProfile.uid,
+        teacherName: state.userProfile.name,
+        students: [],
+        archived: false
+      };
+      state.classes.push(newCls);
+      localStorage.setItem('edusphere_classes', JSON.stringify(state.classes));
+      if (isSupabaseConnected && supabase) {
+        await supabase.from('lms_classes').insert({ id, data: newCls });
+      }
+      document.getElementById('modal-container').innerHTML = '';
+      showToast(`Kelas dibuat! Kode kelas: ${code}`, "success");
+      window.selectClass(id);
+    };
+
+    window.handleJoinClass = async (e) => {
+      e.preventDefault();
+      const code = document.getElementById('join-code-input').value.trim().toUpperCase();
+      if (isSupabaseConnected && supabase) await fetchSupabaseClasses();
+      const target = state.classes.find(c => c.code === code && !c.archived);
+      if (!target) {
+        showToast("Kode kelas tidak ditemukan.", "error");
+        return;
+      }
+      if (!(target.students || []).some(s => s.uid === state.userProfile.uid)) {
+        target.students = [...(target.students || []), { uid: state.userProfile.uid, name: state.userProfile.name, email: state.userProfile.email }];
+        localStorage.setItem('edusphere_classes', JSON.stringify(state.classes));
+        if (isSupabaseConnected && supabase) {
+          await supabase.from('lms_classes').update({ data: target }).eq('id', target.id);
+        }
+      }
+      showToast(`Berhasil bergabung ke ${target.subject}!`, "success");
+      window.selectClass(target.id);
+    };
+
+    window.selectClass = async (classId) => {
+      state.selectedClassId = classId;
+      state.activeMenu = 1;
+      state.classData = getLocalClassStore(classId);
+
+      if (isSupabaseConnected && supabase) {
+        const { data: cfgs } = await supabase.from('lms_configs').select('*').eq('class_id', classId);
+        if (cfgs) {
+          cfgs.forEach(row => {
+            state.classData[row.config_key] = { ...(state.classData[row.config_key] || {}), ...(row.data || {}) };
+          });
+        }
+        const { data: recs } = await supabase.from('lms_records').select('*').eq('class_id', classId);
+        if (recs) {
+          const grouped = {};
+          recs.forEach(r => {
+            if (!grouped[r.collection_name]) grouped[r.collection_name] = [];
+            grouped[r.collection_name].push(r.data);
+          });
+          Object.keys(grouped).forEach(col => { state.classData[col] = grouped[col]; });
+        }
+        persistLocalClassStore(classId);
+      }
+      renderApp();
+    };
+
+    window.exitClass = () => { state.selectedClassId = null; renderApp(); };
+    window.archiveClass = async (id, e) => {
+      e.stopPropagation();
+      const cls = state.classes.find(c => c.id === id);
+      if (cls) {
+        cls.archived = true;
+        localStorage.setItem('edusphere_classes', JSON.stringify(state.classes));
+        if (isSupabaseConnected && supabase) await supabase.from('lms_classes').update({ data: cls }).eq('id', id);
+        renderApp();
+      }
+    };
+
+    window.setActiveMenu = (id) => { state.activeMenu = id; renderApp(); };
+    window.setSubTabMenu4 = (key) => { state.subTabMenu4 = key; renderApp(); };
+    window.setSubTabMenu5 = (key) => { state.subTabMenu5 = key; renderApp(); };
+
+    // Presensi Handlers
+    let pendingAttProof = null;
+    window.toggleAttProof = (val) => {
+      const box = document.getElementById('att-proof-box');
+      if (val === 'SAKIT' || val === 'IZIN') box.classList.remove('hidden');
+      else box.classList.add('hidden');
+    };
+    window.previewAttFile = async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      try {
+        const b64 = await fileToBase64(file, 750);
+        pendingAttProof = { data: b64, name: file.name, type: file.type };
+        document.getElementById('att-preview').innerHTML = `<span class="text-xs text-emerald-700 font-semibold">✓ Berkas siap: ${esc(file.name)}</span>`;
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+    window.submitAttendance = async (e) => {
+      e.preventDefault();
+      const st = document.getElementById('att-status').value;
+      const topic = document.getElementById('att-topic').value;
+      const reason = document.getElementById('att-reason')?.value || '-';
+      if ((st === 'SAKIT' || st === 'IZIN') && (!reason.trim() || !pendingAttProof)) {
+        showToast("Status Sakit / Izin wajib mengisi alasan dan mengunggah bukti pendukung!", "error");
+        return;
+      }
+      await sbInsertRecord(state.selectedClassId, 'attendance', {
+        studentId: state.userProfile.uid,
+        studentName: state.userProfile.name,
+        meetingTopic: topic,
+        requestedStatus: st,
+        status: st === 'HADIR' ? 'HADIR' : 'MENUNGGU VERIFIKASI',
+        reason: st === 'HADIR' ? '-' : reason,
+        proofData: st === 'HADIR' ? null : pendingAttProof.data,
+        proofName: st === 'HADIR' ? null : pendingAttProof.name,
+        timestamp: new Date().toISOString()
+      });
+      pendingAttProof = null;
+      showToast("Presensi berhasil dikirim!", "success");
+      renderApp();
+    };
+    window.saveAttDeadline = async () => {
+      const val = document.getElementById('att-deadline').value;
+      await sbUpsertConfig(state.selectedClassId, 'cptp', { attendanceDeadline: val });
+      showToast("Batas waktu presensi disimpan.", "success");
+    };
+    window.verifyAtt = async (id, ok) => {
+      const rec = state.classData.attendance.find(a => a.id === id);
+      if (!rec) return;
+      await sbUpdateRecord(state.selectedClassId, 'attendance', id, {
+        status: ok ? rec.requestedStatus : 'DITOLAK (TANPA KETERANGAN)',
+        teacherNote: ok ? 'Disetujui guru' : 'Bukti ditolak guru'
+      });
+      showToast("Status presensi diperbarui.", "success");
+      renderApp();
+    };
+    window.viewProof = (id) => {
+      const rec = state.classData.attendance.find(a => a.id === id);
+      if (!rec || !rec.proofData) return;
+      document.getElementById('modal-container').innerHTML = `
+        <div class="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div class="bg-white rounded-2xl max-w-xl w-full p-5 space-y-3">
+            <div class="flex justify-between font-bold text-sm"><span>Bukti ${esc(rec.studentName)}</span><button onclick="document.getElementById('modal-container').innerHTML=''">✕</button></div>
+            ${rec.proofData.startsWith('data:application/pdf') ? `<iframe src="${rec.proofData}" class="w-full h-96 border rounded-xl"></iframe>` : `<img src="${rec.proofData}" class="max-h-96 mx-auto rounded-xl" />`}
+          </div>
+        </div>
+      `;
+    };
+
+    // CP, TP & Alur Handlers
+    window.addTP = async () => {
+      const code = document.getElementById('tp-code').value;
+      const description = document.getElementById('tp-desc').value.trim();
+      const indicator = document.getElementById('tp-ind').value.trim();
+      if (!description) return;
+      const tps = [...(state.classData.cptp.tps || []), { id: Date.now().toString(), code, description, indicator }];
+      await sbUpsertConfig(state.selectedClassId, 'cptp', { tps });
+      renderApp();
+    };
+    window.removeTP = async (id) => {
+      const tps = (state.classData.cptp.tps || []).filter(t => t.id !== id);
+      await sbUpsertConfig(state.selectedClassId, 'cptp', { tps });
+      renderApp();
+    };
+    window.addFlowStep = async () => {
+      const title = document.getElementById('flow-title').value.trim();
+      const description = document.getElementById('flow-desc').value.trim();
+      const duration = document.getElementById('flow-dur').value.trim();
+      if (!title) return;
+      const flow = [...(state.classData.cptp.flow || []), { id: Date.now().toString(), title, description, duration }];
+      await sbUpsertConfig(state.selectedClassId, 'cptp', { flow });
+      renderApp();
+    };
+    window.removeFlowStep = async (id) => {
+      const flow = (state.classData.cptp.flow || []).filter(f => f.id !== id);
+      await sbUpsertConfig(state.selectedClassId, 'cptp', { flow });
+      renderApp();
+    };
+    window.saveCPOnly = async () => {
+      const cp = document.getElementById('cptp-cp').value;
+      await sbUpsertConfig(state.selectedClassId, 'cptp', { cp });
+      showToast("CP, TP, dan Alur disimpan!", "success");
+    };
+
+    // Orientasi Masalah Handlers
+    window.addOriPrompt = async () => {
+      const text = document.getElementById('ori-new-prompt').value.trim();
+      if (!text) return;
+      const prompts = [...(state.classData.orientation.prompts || []), { id: Date.now().toString(), text }];
+      await sbUpsertConfig(state.selectedClassId, 'orientation', { prompts });
+      renderApp();
+    };
+    window.removeOriPrompt = async (id) => {
+      const prompts = (state.classData.orientation.prompts || []).filter(p => p.id !== id);
+      await sbUpsertConfig(state.selectedClassId, 'orientation', { prompts });
+      renderApp();
+    };
+    window.saveOrientation = async () => {
+      await sbUpsertConfig(state.selectedClassId, 'orientation', {
+        problemText: document.getElementById('ori-problem').value,
+        videoUrl: document.getElementById('ori-video').value
+      });
+      showToast("Orientasi Masalah & Pertanyaan Pemantik disimpan!", "success");
+    };
+    window.submitOrientation = async (e) => {
+      e.preventDefault();
+      await sbInsertRecord(state.selectedClassId, 'orientationSubmissions', {
+        studentId: state.userProfile.uid,
+        studentName: state.userProfile.name,
+        answers: { general: document.getElementById('ori-student-ans').value },
+        submittedAt: new Date().toISOString()
+      });
+      showToast("Tanggapan dikirim!", "success");
+      renderApp();
+    };
+
+    // Pre-Test, Modul, Formatif, Sumatif, Post-Test Handlers
+    window.saveModuleContent = async () => {
+      await sbUpsertConfig(state.selectedClassId, 'learningFlow', {
+        module: {
+          ...state.classData.learningFlow.module,
+          title: document.getElementById('mod-title').value,
+          text: document.getElementById('mod-text').value
+        }
+      });
+      showToast("Modul pembelajaran disimpan!", "success");
+    };
+    window.markModuleRead = async () => {
+      const existing = state.classData.flowProgress.find(f => f.studentId === state.userProfile.uid);
+      if (existing) {
+        await sbUpdateRecord(state.selectedClassId, 'flowProgress', existing.id, { moduleStatus: 'Selesai dipelajari' });
+      } else {
+        await sbInsertRecord(state.selectedClassId, 'flowProgress', { studentId: state.userProfile.uid, studentName: state.userProfile.name, moduleStatus: 'Selesai dipelajari' });
+      }
+      showToast("Modul ditandai selesai dipelajari!", "success");
+      renderApp();
+    };
+    window.addQuizQuestion = async (quizKey) => {
+      const type = document.getElementById(`q-type-${quizKey}`).value;
+      const weight = Number(document.getElementById(`q-weight-${quizKey}`).value || 20);
+      const correctAnswer = document.getElementById(`q-key-${quizKey}`).value.trim();
+      const question = document.getElementById(`q-text-${quizKey}`).value.trim();
+      const options = [0, 1, 2, 3].map(i => document.getElementById(`q-opt${i}-${quizKey}`)?.value || '');
+      if (!question) return;
+
+      const qObj = { id: 'q_' + Date.now(), type, weight, correctAnswer, question, options };
+      if (quizKey === 'pretest' || quizKey === 'posttest') {
+        const list = [...(state.classData.learningFlow[quizKey] || []), qObj];
+        await sbUpsertConfig(state.selectedClassId, 'learningFlow', { [quizKey]: list });
+      } else {
+        const list = [...(state.classData.assessments[quizKey] || []), qObj];
+        await sbUpsertConfig(state.selectedClassId, 'assessments', { [quizKey]: list });
+      }
+      renderApp();
+    };
+    window.deleteQuizQuestion = async (quizKey, qId) => {
+      if (quizKey === 'pretest' || quizKey === 'posttest') {
+        const list = (state.classData.learningFlow[quizKey] || []).filter(q => q.id !== qId);
+        await sbUpsertConfig(state.selectedClassId, 'learningFlow', { [quizKey]: list });
+      } else {
+        const list = (state.classData.assessments[quizKey] || []).filter(q => q.id !== qId);
+        await sbUpsertConfig(state.selectedClassId, 'assessments', { [quizKey]: list });
+      }
+      renderApp();
+    };
+    window.submitQuizAnswers = async (e, quizKey) => {
+      e.preventDefault();
+      const questions = (quizKey === 'pretest' || quizKey === 'posttest')
+        ? (state.classData.learningFlow[quizKey] || [])
+        : (state.classData.assessments[quizKey] || []);
+
+      const formData = new FormData(e.target);
+      const answers = {};
+      const analysis = {};
+      let totalWeight = questions.reduce((acc, q) => acc + Number(q.weight || 10), 0) || 100;
+      let earned = 0;
+
+      for (const q of questions) {
+        const ans = (formData.get(`ans_${q.id}`) || '').toString().trim();
+        answers[q.id] = ans;
+        const isCorrect = ans.toLowerCase() === (q.correctAnswer || '').trim().toLowerCase();
+        if (isCorrect) {
+          earned += Number(q.weight || 10);
+          analysis[q.id] = { status: 'Benar', score: Number(q.weight || 10), note: 'Sesuai kunci jawaban.' };
+        } else {
+          analysis[q.id] = { status: 'Salah', score: 0, note: `Kunci benar: ${q.correctAnswer}` };
+        }
+      }
+
+      const finalScore = Math.round((earned / totalWeight) * 100);
+
+      if (quizKey === 'pretest' || quizKey === 'posttest') {
+        const existing = state.classData.flowProgress.find(f => f.studentId === state.userProfile.uid);
+        const patch = {
+          studentId: state.userProfile.uid,
+          studentName: state.userProfile.name,
+          [`${quizKey}Done`]: true,
+          [`${quizKey}Score`]: finalScore,
+          [`${quizKey}Answers`]: answers,
+          [`${quizKey}Analysis`]: analysis
+        };
+        if (existing) await sbUpdateRecord(state.selectedClassId, 'flowProgress', existing.id, patch);
+        else await sbInsertRecord(state.selectedClassId, 'flowProgress', patch);
+      } else {
+        await sbInsertRecord(state.selectedClassId, 'assessmentSubmissions', {
+          type: quizKey,
+          studentId: state.userProfile.uid,
+          studentName: state.userProfile.name,
+          answers,
+          aiScore: finalScore,
+          confirmedScore: finalScore,
+          aiAnalysis: analysis,
+          submittedAt: new Date().toISOString()
+        });
+      }
+
+      showToast(`Jawaban dikumpulkan! Nilai Anda: ${finalScore}`, "success");
+      renderApp();
+    };
+
+    // AI Tutor & AI Penilai Handlers
+    window.askAITutor = async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('ai-tutor-input');
+      const q = input.value.trim();
+      if (!q) return;
+      input.value = '';
+      try {
+        const ans = await callGeminiAPI(q, "Anda adalah AI Tutor edukatif. Bimbing siswa memahami langkah demi langkah tanpa langsung memberi jawaban akhir.");
+        await sbInsertRecord(state.selectedClassId, 'aiChats', {
+          studentId: state.userProfile.uid,
+          studentName: state.userProfile.name,
+          question: q,
+          answer: ans,
+          timestamp: new Date().toISOString()
+        });
+        renderApp();
+      } catch (err) {
+        showToast("AI Tutor sedang sibuk: " + err.message, "error");
+      }
+    };
+
+    window.runAIGrader = async (e) => {
+      e.preventDefault();
+      state.aiGradingLoading = true;
+      renderApp();
+      try {
+        const q = document.getElementById('ai-grade-q').value;
+        const rubric = document.getElementById('ai-grade-rubric').value;
+        const ans = document.getElementById('ai-grade-ans').value;
+        const res = await callGeminiAPI(
+          `Soal: ${q}\nRubrik/Kunci: ${rubric}\nJawaban Siswa: ${ans}\nNilai maksimal 100.`,
+          "Anda adalah AI Penilai jawaban siswa yang objektif dan konstruktif.",
+          {
+            type: "OBJECT",
+            properties: {
+              score: { type: "NUMBER" },
+              status: { type: "STRING" },
+              feedback: { type: "STRING" },
+              misconception: { type: "STRING" }
+            },
+            required: ["score", "status", "feedback", "misconception"]
+          }
+        );
+        state.aiGradingResult = res;
+      } catch (err) {
+        showToast("Gagal menilai dengan AI: " + err.message, "error");
+      } finally {
+        state.aiGradingLoading = false;
+        renderApp();
+      }
+    };
+
+    // LKPD Handlers
+    window.saveLKPDConfig = async () => {
+      await sbUpsertConfig(state.selectedClassId, 'lkpd', {
+        title: document.getElementById('lkpd-title').value,
+        steps: document.getElementById('lkpd-steps').value,
+        simUrl: document.getElementById('lkpd-sim-url').value
+      });
+      showToast("Pengaturan LKPD & Simulasi disimpan!", "success");
+    };
+    window.submitLKPD = async (e) => {
+      e.preventDefault();
+      const existing = state.classData.lkpdSubmissions.find(s => s.studentId === state.userProfile.uid);
+      const payload = {
+        studentId: state.userProfile.uid,
+        studentName: state.userProfile.name,
+        obsRows: document.getElementById('lkpd-ans-obs').value,
+        conclusion: document.getElementById('lkpd-ans-conc').value,
+        status: 'Sudah Dikumpulkan',
+        submittedAt: new Date().toISOString()
+      };
+      if (existing) await sbUpdateRecord(state.selectedClassId, 'lkpdSubmissions', existing.id, payload);
+      else await sbInsertRecord(state.selectedClassId, 'lkpdSubmissions', payload);
+      showToast("LKPD berhasil dikumpulkan! Asesmen Sumatif kini terbuka.", "success");
+      renderApp();
+    };
+    window.gradeLKPD = async (subId) => {
+      const val = Number(document.getElementById(`lkpd-grade-${subId}`).value || 0);
+      await sbUpdateRecord(state.selectedClassId, 'lkpdSubmissions', subId, { score: val, status: 'Sudah Dinilai' });
+      showToast("Nilai LKPD disimpan!", "success");
+      renderApp();
+    };
+
+    // Zoom & Diskusi Handlers
+    window.addZoomMeeting = async (e) => {
+      e.preventDefault();
+      await sbInsertRecord(state.selectedClassId, 'zoomMeetings', {
+        topic: document.getElementById('zm-topic').value,
+        date: document.getElementById('zm-date').value,
+        joinUrl: document.getElementById('zm-url').value
+      });
+      showToast("Jadwal Zoom ditambahkan!", "success");
+      renderApp();
+    };
+    window.createDiscussionPost = async (e) => {
+      e.preventDefault();
+      const txt = document.getElementById('disc-text').value.trim();
+      if (!txt) return;
+      await sbInsertRecord(state.selectedClassId, 'discussions', {
+        authorId: state.userProfile.uid,
+        authorName: state.userProfile.name,
+        authorRole: state.userProfile.role,
+        content: txt,
+        createdAt: new Date().toISOString()
+      });
+      renderApp();
+    };
+
+    // Remedial & Pengayaan Handlers
+    window.saveRemedialEnrichment = async () => {
+      await sbUpsertConfig(state.selectedClassId, 'remedialEnrichment', {
+        remedialMaterial: document.getElementById('re-rem').value,
+        enrichmentMaterial: document.getElementById('re-enr').value
+      });
+      showToast("Materi Remedial & Pengayaan disimpan!", "success");
+    };
+
+    // =========================================================================
+    // 7. BOOTSTRAP AWAL APLIKASI
+    // =========================================================================
+    (async function bootstrap() {
+      if (isSupabaseConnected) {
+        await fetchSupabaseClasses();
+      }
+      renderApp();
+    })();
+  </script>
+</body>
+</html>
