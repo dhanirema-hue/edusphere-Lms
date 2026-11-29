@@ -45,8 +45,8 @@
     // =========================================================================
     // 1. KONFIGURASI SUPABASE & STATE TERPUSAT
     // =========================================================================
-    const savedSbUrl = localStorage.getItem('edusphere_sb_url') || (typeof __supabase_url !== 'undefined' ? __supabase_url : '');
-    const savedSbKey = localStorage.getItem('edusphere_sb_key') || (typeof __supabase_key !== 'undefined' ? __supabase_key : '');
+const savedSbUrl = localStorage.getItem('edusphere_sb_url') || (typeof __supabase_url !== 'undefined' ? __supabase_url : 'https://wagprayvpvulbddsrlia.supabase.co');
+const savedSbKey = localStorage.getItem('edusphere_sb_key') || (typeof __supabase_key !== 'undefined' ? __supabase_key : 'sb_publishable_Ru76ZhWy-SwTygQay_SAVw_KvlBnss4');
 
     let supabase = null;
     let isSupabaseConnected = false;
